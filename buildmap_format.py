@@ -195,8 +195,10 @@ class BuildWall:
         self.startVect = Vector((self.xScal, self.yScal*-1))
         self.endVect   = Vector((self.getPoint2Wall().xScal, self.getPoint2Wall().yScal*-1))
         self.wallVect  = self.endVect - self.startVect
-        self.angle     = Vector((1,0)).angle_signed(self.wallVect)
         self.length    = self.wallVect.length
+        self.angle     = None if self.length == 0 else Vector((1,0)).angle_signed(self.wallVect)
+        if self.length == 0:
+            log.warning(f"Wall {self.indexInMap} in sector {self.sector.sectorIndex} has zero length; no wall surface will be generated.")
     
     def getPoint2Wall(self):
         if (self.data.point2 < self.sector.data.wallptr) \
@@ -307,7 +309,7 @@ class BuildWall:
         
         def getClippedVertices(self):
             cverts = []
-            if len(self.vertices) != 4:
+            if self.wall.length == 0 or len(self.vertices) != 4:
                 return cverts
             a, b, c, d = self.vertices
             wallHeight     = d.z*-1 - a.z*-1  ## z height on this wall (sectTop - sectBot)
@@ -794,6 +796,11 @@ class BuildMapBase(ABC):
 
         ## Postprocessing: Calculate slope for x and y directions separately
         for sect in self.getSectors():
+            if sect.walls[0].length == 0:
+                for level in sect.level:
+                    if sect.slopeAbs[level.type.name] != 0 or level.isTexAlignToFirstWall():
+                        log.warning(f"Sector {sect.sectorIndex} {level.type.name}: first wall has zero length; using base height and absolute texture alignment for review.")
+                continue  ## Keep the initialized zero slope vectors.
             for lvl in self.Level:
                 sect.slopeVector[lvl.name] = Vector(((math.sin(sect.walls[0].angle) * sect.slopeAbs[lvl.name]),
                                                      (math.cos(sect.walls[0].angle) * -1 * sect.slopeAbs[lvl.name])))
@@ -856,6 +863,8 @@ class BuildMapBase(ABC):
         for wall in self.getWalls():
             point2Wall = wall.getPoint2Wall()
             if point2Wall is not None:
+                if (wall.data.x, wall.data.y) == (point2Wall.data.x, point2Wall.data.y):
+                    continue  ## A point alone does not establish a shared wall edge.
                 key = tuple(sorted([(wall.data.x, wall.data.y), (point2Wall.data.x, point2Wall.data.y)]))
                 if walls_dict.get(key) is None:
                     walls_dict[key] = []

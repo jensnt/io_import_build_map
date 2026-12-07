@@ -335,7 +335,7 @@ class BuildMapImporter:
         flipXFactor     = level.getTexFlipXFactor()
         flipYFactor     = level.getTexFlipYFactor()
         
-        if level.isTexAlignToFirstWall():
+        if level.isTexAlignToFirstWall() and level.sector.walls[0].length != 0:
             ## convert xCoord and yCoord to a coordinate system centered on and aligned with the first sector wall
             vertexVectorAligned = Vector((xCoord, yCoord*-1)) - level.sector.walls[0].startVect
             vertexVectorAligned.rotate(mathutils.Matrix.Rotation(level.sector.walls[0].angle, 2))
