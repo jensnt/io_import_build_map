@@ -416,7 +416,8 @@ class BuildMapImporter:
         ## default wall height = 16pud = 16384z = 64px = 2m
         ## the default wall height of 8192*2 z units is supposed to fit 64 pixels of a non stretched texture
         ## (wall.yrepeat * 8) this is how many pixels a wall of the default height of (8192*2) really covers! (not 64 anymore) (a wall of different height covers different amout of pixels)
-        ## ypanning=256 means moving the texture up (vertex down) one size of the whole image how it appears stretched (moving much more if stretched wide)
+        ## Classic BUILD Y panning uses the next power-of-two height (minimum 2 pixels).
+        legacyHeight = 1 << max(1, (int(picDimY) - 1).bit_length())
         uvy = self.calculateWallUVCoord(
             inputCoord  = zCoordRelativeToZBottom,
             alignTexZ   = alignTexZRelativeToZBottom,
@@ -424,7 +425,7 @@ class BuildMapImporter:
             repeat      = wall.data.yrepeat,
             panning     = wall.data.ypanning,
             picDim      = picDimY,
-            panDivisor  = 256,
+            panDivisor  = 256 * picDimY / legacyHeight,
             panSign     = -1,
             pixFactor   = 0.5,
             flipPlus    = 0,
