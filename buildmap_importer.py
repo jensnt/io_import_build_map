@@ -382,11 +382,12 @@ class BuildMapImporter:
     
     def calculateWallUVCoords(self, wPart, vertex):
         wall = wPart.wall
+        texWall = wPart.getTextureSourceWall()
         alignTexZ = wPart.alignTexZ * -1
         picDimX, picDimY = self.matManager.getDimensions(wPart.getPicNum())
         
         # if the 90°-rotation flag is set, swap texture width and height
-        if wall.getTexRotate():
+        if texWall.getTexRotate():
             picDimX, picDimY = picDimY, picDimX
         
         # compute normalized distance along the wall (0 to 1)
@@ -403,7 +404,7 @@ class BuildMapImporter:
             alignTexZ   = 0,
             flipFactor  = wall.getTexFlipXFactor(),
             repeat      = wall.data.xrepeat,
-            panning     = wall.data.xpanning,
+            panning     = texWall.data.xpanning,
             picDim      = picDimX,
             panDivisor  = picDimX,
             panSign     = 1,
@@ -421,9 +422,9 @@ class BuildMapImporter:
         uvy = self.calculateWallUVCoord(
             inputCoord  = zCoordRelativeToZBottom,
             alignTexZ   = alignTexZRelativeToZBottom,
-            flipFactor  = wall.getTexFlipYFactor(),
+            flipFactor  = texWall.getTexFlipYFactor(),
             repeat      = wall.data.yrepeat,
-            panning     = wall.data.ypanning,
+            panning     = texWall.data.ypanning,
             picDim      = picDimY,
             panDivisor  = 256 * picDimY / legacyHeight,
             panSign     = -1,
@@ -433,7 +434,7 @@ class BuildMapImporter:
         )
         
         # if rotated, rotate UV by 90° clockwise:
-        if wall.getTexRotate():
+        if texWall.getTexRotate():
             return (uvy, 1.0 - uvx)
         
         return (uvx, uvy)

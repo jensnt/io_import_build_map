@@ -285,7 +285,7 @@ class BuildWall:
                     ## Case 2 (bottom portion of red wall)
                     self.wallType      = self.bmap.WallType.REDBOT
                     self.sectTopLevel  = self.neighborSector.getFloor()
-                    if self.wall.getTexAlignFlag():
+                    if self.getTextureSourceWall().getTexAlignFlag():
                         self.alignTexZ = self.wall.sector.getCeiling().zScal   ## Flags = 4: Aligned to ceiling of own sector
                     else:
                         self.alignTexZ = self.neighborSector.getFloor().zScal  ## Flags = 0: Aligned to floor of neighbor sector (upper edge of lower wall portion)
@@ -344,16 +344,18 @@ class BuildWall:
             else:
                 return False
         
+        def getTextureSourceWall(self):
+            if (self.wallType == self.bmap.WallType.REDBOT) and self.wall.getTexBottomSwap():
+                neighborWall = self.wall.getNeighborWall()
+                if neighborWall is not None:
+                    return neighborWall
+            return self.wall
+
         def getPicNum(self):
-            ## Get picnum, taking swapped textures for bottom walls into account
-            neighborWall = self.wall.getNeighborWall()
-            if (self.wallType == self.bmap.WallType.REDBOT) and self.wall.getTexBottomSwap() and (neighborWall is not None):
-                return neighborWall.data.picnum
-            else:
-                return self.wall.data.picnum
+            return self.getTextureSourceWall().data.picnum
         
         def getShadeColor(self):
-            return self.bmap.calculateShadeColor(self.wall.data.shade)
+            return self.bmap.calculateShadeColor(self.getTextureSourceWall().data.shade)
         
         def getName(self, useIndexInMap=False, prefix=""):
             if self.wallType == self.bmap.WallType.REDBOT:
