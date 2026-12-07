@@ -323,6 +323,12 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
             handler.setFormatter(logging.Formatter(
                 '%(asctime)s %(levelname)8s %(name)s %(message)s'))
             previous_level = log.level
+            console_handler = None
+            if not log.hasHandlers():
+                console_handler = logging.StreamHandler()
+                console_handler.setLevel(logging.INFO)
+                console_handler.setFormatter(handler.formatter)
+                log.addHandler(console_handler)
             log.addHandler(handler)
             log.setLevel(logging.DEBUG)
             try:
@@ -339,6 +345,9 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
                 log.removeHandler(handler)
                 log.setLevel(previous_level)
                 handler.close()
+                if console_handler is not None:
+                    log.removeHandler(console_handler)
+                    console_handler.close()
                 try:
                     text = bpy.data.texts.new(f"{os.path.basename(self.filepath)}_Import_Log")
                     text.use_fake_user = True
