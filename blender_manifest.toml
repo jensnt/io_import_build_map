@@ -26,4 +26,5 @@ paths_exclude_pattern = [
   "/*.zip",
   "/example/",
   "/images/",
+  "/tests/",
 ]
