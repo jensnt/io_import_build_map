@@ -161,6 +161,8 @@ class PicnumEntry(FileInfo):
     anim_framecount: int = 0
     center_offset_x: int = 0
     center_offset_y: int = 0
+    art_width: Optional[int] = None
+    art_height: Optional[int] = None
 
 
 
@@ -777,6 +779,8 @@ class TextureImporter:
                 archive_entry_offset = info.archive_entry_offset,
                 art_byte_offset      = pos,
                 art_picanm_available = True,
+                art_width = tilesizx,
+                art_height = tilesizy,
                 anim_type  = atype,
                 anim_speed = speed,
                 anim_framecount = frames,
@@ -840,6 +844,10 @@ class TextureImporter:
             "center_offset_x":      int(entry.center_offset_x),
             "center_offset_y":      int(entry.center_offset_y),
         }
+        if entry.art_width is not None:
+            props["art_width"] = int(entry.art_width)
+        if entry.art_height is not None:
+            props["art_height"] = int(entry.art_height)
         img["build_tile_props"] = props
     
     @staticmethod
@@ -920,6 +928,8 @@ class TextureImporter:
             anim_framecount      = get_int("anim_framecount", 0),
             center_offset_x      = get_int("center_offset_x", 0),
             center_offset_y      = get_int("center_offset_y", 0),
+            art_width            = get_int("art_width"),
+            art_height           = get_int("art_height"),
         )
 
         return entry
