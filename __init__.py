@@ -41,6 +41,7 @@ if "bpy" in locals():
     if "buildmap_materialmanager" in locals():
         importlib.reload(buildmap_materialmanager)
 
+import io
 import logging
 import os
 
@@ -316,6 +317,37 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         return prefs_textureFolder
     
     def execute(self, context):
+        with io.StringIO() as log_buffer:
+            handler = logging.StreamHandler(log_buffer)
+            handler.setLevel(logging.DEBUG)
+            handler.setFormatter(logging.Formatter(
+                '%(asctime)s %(levelname)8s %(name)s %(message)s'))
+            previous_level = log.level
+            log.addHandler(handler)
+            log.setLevel(logging.DEBUG)
+            try:
+                log.info("Importing map: %s", self.filepath)
+                log.info("Skip Invalid Geometry: %s; Heuristic Wall Search: %s",
+                         self.ignoreErrors, self.heuristicWallSearch)
+                result = self._execute_import(context)
+                log.info("Import result: %s", ", ".join(sorted(result)))
+                return result
+            except Exception:
+                log.exception("Import failed with an unexpected exception")
+                raise
+            finally:
+                log.removeHandler(handler)
+                log.setLevel(previous_level)
+                handler.close()
+                try:
+                    text = bpy.data.texts.new(f"{os.path.basename(self.filepath)}_Import_Log")
+                    text.use_fake_user = True
+                    text.write(log_buffer.getvalue())
+                    text.cursor_set(0)
+                except Exception:
+                    log.exception("Could not save import log to a Text datablock")
+
+    def _execute_import(self, context):
         wm = context.window_manager
         wm.progress_begin(0, 1)
         wm.progress_update(0)
@@ -324,6 +356,7 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         try:
             bmap = BuildMap(self.filepath, self.heuristicWallSearch, self.ignoreErrors)
         except ValueError as e:
+            log.error("Parsing file failed! %s", e)
             self.report({'ERROR'}, 'Parsing file failed! %s'%str(e))
             return {'CANCELLED'}
         except Exception as e:
