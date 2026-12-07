@@ -294,10 +294,10 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
                        "This might fix errors in the map but can also introduce errors"),
         default = False)
     ignoreErrors : bpy.props.BoolProperty(
-        name="Ignore Map Errors",
-        description = ("If you encounter a corrupted map that gives you errors where for example the number of walls appears incorrect, you can try this option.\n"
-                       "The importer will try to skip corrupted parts of the map.\n"
-                       "No guarantee for success, though"),
+        name="Skip Invalid Geometry",
+        description = ("Attempt to import maps with structural errors by skipping invalid geometry.\n"
+                       "Parts of the map may be missing in the imported result.\n"
+                       "Successful import is not guaranteed."),
         default = False)
     
     selectedTextureFolder = None

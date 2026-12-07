@@ -93,10 +93,10 @@ The following Import Options are available:
 - **Heuristic Wall Search**
   - Try to find neighboring walls between sectors based on their position.  
     This might fix errors in the map but can also introduce errors.
-- **Ignore Map Errors**
-  - If you encounter a corrupted map that gives you errors where for example the number of walls appears incorrect, you can try this option.  
-    The importer will try to skip corrupted parts of the map.  
-    No guarantee for success, though.
+- **Skip Invalid Geometry**
+  - Attempt to import maps with structural errors by skipping invalid geometry.  
+    Parts of the map may be missing in the imported result.  
+    Successful import is not guaranteed.
 
 ## Custom Properties
 
