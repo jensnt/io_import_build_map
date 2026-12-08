@@ -441,6 +441,47 @@ class BuildMapImporter:
     
     
     
+    @staticmethod
+    def legacyNPOTSamplingDiffers(width, height, yMin, yMax):
+        if width <= 0 or height <= 0 or (height & (height - 1)) == 0 or yMax <= yMin:
+            return False
+        period = 1 << (height - 1).bit_length()
+        periodStart = math.floor(yMin / period) * period
+        ## Rows agree only when the legacy and actual repeat phases agree.
+        ## The padded part additionally advances one column (unless width is 1).
+        matchingEnd = periodStart + (height if width > 1 else period)
+        return periodStart % height != 0 or yMax > matchingEnd
+
+    def getLegacyNPOTReview(self, wPart, uvs):
+        if wPart.isSky():
+            return None
+        picnum = wPart.getPicNum()
+        width, height = self.matManager.getDimensions(picnum)
+        rotated = wPart.getTextureSourceWall().getTexRotate()
+        effectiveWidth, effectiveHeight = (height, width) if rotated else (width, height)
+        if effectiveHeight <= 0 or (effectiveHeight & (effectiveHeight - 1)) == 0:
+            return None
+        entry = self.matManager.getPicnumEntry(picnum)
+        if entry is None or entry.image is None or not entry.file_or_archive_path:
+            return None
+        ## Do not diagnose replacements with known mismatching logical dimensions.
+        if entry.art_width is not None and entry.art_height is not None:
+            if (width, height) != (entry.art_width, entry.art_height):
+                return None
+            dimensionSource = "ART"
+        else:
+            dimensionSource = "assumed native image size"
+        ## BUILD samples downwards, Blender UVs upwards. Undo the final UV rotation.
+        ys = [-uv[0 if rotated else 1] * effectiveHeight for uv in uvs]
+        ## Ignore rounding noise at texel boundaries, not ordinary subpixel ranges.
+        yMin, yMax = round(min(ys), 6), round(max(ys), 6)
+        if not self.legacyNPOTSamplingDiffers(effectiveWidth, effectiveHeight, yMin, yMax):
+            return None
+        period = 1 << (effectiveHeight - 1).bit_length()
+        return (f"sector={wPart.wall.sector.sectorIndex}, wall={wPart.wall.indexInMap}, "
+                f"part={wPart.wallType.name}, tile={picnum} ({width}x{height}, {dimensionSource}), "
+                f"rotated={rotated}, legacy Y period={period} px, Y range=[{yMin:.6g}, {yMax:.6g}] px")
+
     def addMapGeometry(self, splitSectors, splitWalls, splitSky, shadeToVertexColors=True):
         log.debug(f"Adding Map Geometry")
         collectionMapGeo = bpy.data.collections.new("%sMap"%self.objectPrefix)
@@ -516,6 +557,9 @@ class BuildMapImporter:
                         objCrtrWall.vertIdx += 1
                     if len(face) > 0:
                         objCrtrWall.addFace(face, wPart.getPicNum(), wPart.getShadeColor())
+                        review = self.getLegacyNPOTReview(wPart, objCrtrWall.vertUVs[-len(face):])
+                        if review is not None:
+                            objCrtrWall.npotReviews.append((len(objCrtrWall.faces) - 1, review))
                     if splitThisWall:
                         objCrtrWall.create(collectionSkyGeo if splitToSky else collectionWalls)
                         self.saveWallCustomProps(wall, objCrtrWall.obj)
@@ -535,6 +579,7 @@ class BuildMapImporter:
             self.facePicnums = list()
             self.faceShadeColors = list()
             self.faceIsFlipped = list()
+            self.npotReviews = list()
             self.picnumMatIdxDict = dict()
             self.obj = None
             self.vertColorLayer = None
@@ -581,5 +626,9 @@ class BuildMapImporter:
                 if self.vertColorLayer is not None:
                     for loop_idx in face.loop_indices:
                         self.vertColorLayer.data[loop_idx].color = self.faceShadeColors[face.index]
+
+            for faceIndex, review in self.npotReviews:
+                log.info("Legacy NPOT sampling review: object=%r, face=%d, %s",
+                         self.obj.name, faceIndex, review)
 
             return self.obj
