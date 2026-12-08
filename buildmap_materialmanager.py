@@ -20,6 +20,7 @@
 
 
 
+from dataclasses import replace
 import logging
 import os
 import re
@@ -27,7 +28,7 @@ from typing import Optional, Tuple, Dict
 
 import bpy
 
-from .buildmap_format import MapType, BuildMapBase
+from .buildmap_format import MapType, BuildMapBase, Sidedness
 from .texture_importer import TextureImporter, PicnumEntry
 
 log = logging.getLogger(__name__)
@@ -35,25 +36,26 @@ log = logging.getLogger(__name__)
 
 
 class materialManager:
-    def __init__(self, bmap: BuildMapBase, picnum_dict, texFolder, userArtTexFolder, reuseExistingMaterials=True, sampleClosestTexel=True, shadeToVertexColors=True, proceduralMaterialEffects=False, useBackfaceCulling=False):
+    def __init__(self, bmap: BuildMapBase, picnum_dict, texFolder, userArtTexFolder, reuseExistingMaterials=True, sampleClosestTexel=True, shadeToVertexColors=True, proceduralMaterialEffects=False, cullNeutralGeometry=False):
         log.debug(f"materialManager init with texFolder: {texFolder}")
         log.debug(f"materialManager init with userArtTexFolder: {userArtTexFolder}")
-        log.debug(f"materialManager init with reuseExistingMaterials: {reuseExistingMaterials}  sampleClosestTexel: {sampleClosestTexel}  shadeToVertexColors: {shadeToVertexColors}  proceduralMaterialEffects: {proceduralMaterialEffects}  useBackfaceCulling: {useBackfaceCulling}")
+        log.debug(f"materialManager init with reuseExistingMaterials: {reuseExistingMaterials}  sampleClosestTexel: {sampleClosestTexel}  shadeToVertexColors: {shadeToVertexColors}  proceduralMaterialEffects: {proceduralMaterialEffects}  cullNeutralGeometry: {cullNeutralGeometry}")
         self.blversion = bpy.app.version
         self.bmap = bmap
-        self.picnum_dict = picnum_dict
+        self.textureEntries = dict(picnum_dict)
         self.textureFolder = None
         self.userArtTextureFolder = None
         self.texFileMap: Dict[str, str] = {}
         self.userArtTexFileMap: Dict[str, str] = {}
-        self.materialDict: Dict[int, Tuple[bpy.types.Material, Optional[PicnumEntry]]] = {}
-        self.dimensionsDict = {}
+        self.materialDict: Dict[Tuple[int, Sidedness], bpy.types.Material] = {}
+        self.materialSources = {}
+        self.fallbackImages = {}
         self.existingMats = {}
         self.reuseExistingMaterials = reuseExistingMaterials
         self.sampleClosestTexel = sampleClosestTexel
         self.shadeToVertexColors = shadeToVertexColors
         self.proceduralMaterialEffects = proceduralMaterialEffects
-        self.useBackfaceCulling = useBackfaceCulling
+        self.cullNeutralGeometry = cullNeutralGeometry
         
         if self.reuseExistingMaterials:
             for existingMat in bpy.data.materials:
@@ -110,18 +112,20 @@ class materialManager:
         
         return imgFilePath
     
-    def __createMaterial(self, picnum) -> Tuple[bpy.types.Material, Optional[PicnumEntry]]:
-        matName = self.getMaterialName(picnum)
-        matNameLegacy = self.getMaterialNameLegacy(picnum)
-        existingMat = None
-        if self.reuseExistingMaterials:
-            existingMat = self.existingMats.get(matName, None)
-            if existingMat is None:
-                existingMat = self.existingMats.get(matNameLegacy, None)
-        regexDefault = re.compile(TextureImporter.getTextureFileNamePattern(picnum), re.IGNORECASE)
-        
-        picnum_entry = self.picnum_dict.get(picnum, None)
-        if not picnum_entry:
+    def getMaterialVariantName(self, picnum, sidedness):
+        suffix = {Sidedness.EITHER: "", Sidedness.ONE_SIDED: "_OneSided",
+                  Sidedness.TWO_SIDED: "_TwoSided"}[sidedness.forMaterial()]
+        return self.getMaterialName(picnum) + suffix
+
+    def getBackfaceCulling(self, sidedness):
+        return (sidedness is Sidedness.ONE_SIDED or
+                (sidedness is Sidedness.EITHER and self.cullNeutralGeometry))
+
+    def getTextureEntry(self, picnum):
+        ## Resolve the tile independently of material creation.
+        picnum_entry = self.textureEntries.get(picnum)
+        if picnum_entry is None:
+            regexDefault = re.compile(TextureImporter.getTextureFileNamePattern(picnum), re.IGNORECASE)
             log.debug(f"No picnum_entry for picnum {picnum} found in picnum_dict! Trying with legacy code.")
             img_path_legacy = self.findPicnumFile(picnum, regexDefault, self.texFileMap, self.userArtTexFileMap)
             img_legacy = None
@@ -150,17 +154,48 @@ class materialManager:
             )
             if img_legacy is not None:
                 TextureImporter.write_image_props(img_legacy, picnum_entry)
-        
-        
-        ## Reuse an existing material
+            self.textureEntries[picnum] = picnum_entry
+        return picnum_entry
+
+    def getMaterialSource(self, picnum, sidedness):
+        key = (picnum, sidedness.forMaterial())
+        if key not in self.materialSources:
+            name = self.getMaterialVariantName(*key)
+            baseName = self.getMaterialName(picnum)
+            legacyName = self.getMaterialNameLegacy(picnum)
+            existingMat = self.existingMats.get(name)
+            ## A previous import may have used a numeric suffix because the exact
+            ## name was occupied by a material with different settings.
+            if existingMat is not None and not self.canReuseMaterial(existingMat, *key):
+                for matName, mat in self.existingMats.items():
+                    if (matName.startswith(name + ".") and matName[len(name)+1:].isdigit()
+                            and mat.get("build_sidedness") == key[1].value
+                            and self.canReuseMaterial(mat, *key)):
+                        existingMat = mat
+                        break
+            if existingMat is None:
+                ## Preserve custom shaders from old imports when creating a variant.
+                existingMat = self.existingMats.get(baseName) or self.existingMats.get(legacyName)
+            entry = self.getTextureEntry(picnum)
+            self.materialSources[key] = (existingMat, self.getMaterialTextureEntry(picnum, existingMat, entry))
+        return self.materialSources[key]
+
+    def canReuseMaterial(self, mat, picnum, sidedness):
+        name = self.getMaterialVariantName(picnum, sidedness)
+        namedVariant = mat.name == name or mat.name.startswith(name + ".")
+        if sidedness is Sidedness.EITHER:
+            namedVariant = namedVariant or mat.name == self.getMaterialNameLegacy(picnum)
+        return (namedVariant and mat.use_backface_culling == self.getBackfaceCulling(sidedness)
+                and mat.get("build_sidedness", sidedness.value) == sidedness.value)
+
+    def getMaterialTextureEntry(self, picnum, existingMat, picnum_entry):
+        regexDefault = re.compile(TextureImporter.getTextureFileNamePattern(picnum), re.IGNORECASE)
+        ## Recover texture dimensions and metadata from a reused material.
         ## Must allow for materials even without image and materials that the user created without restrictions
-        if self.reuseExistingMaterials and (existingMat is not None):
+        if existingMat is not None:
             existing_img = None
             recovered_picnum_entry = None
             reused_picnum_entry = picnum_entry
-            reused_size = TextureImporter.DEFAULT_TILE_DIM
-            if reused_picnum_entry.image is not None:
-                reused_size = reused_picnum_entry.image.size
             
             ## Try to find an image node in the existing material containing a picnum_entry
             for node in existingMat.node_tree.nodes:
@@ -169,7 +204,7 @@ class materialManager:
                     recovered_picnum_entry = TextureImporter.get_picnum_entry_from_image(img)
                     if recovered_picnum_entry is not None:
                         existing_img = img
-                        log.debug(f"Image Node with image name {img.name} found in existing material {matName} by picnum_entry. (picnum:{recovered_picnum_entry.tile_index} center_offset_x:{recovered_picnum_entry.center_offset_x} center_offset_y:{recovered_picnum_entry.center_offset_y} path_with_entry:{recovered_picnum_entry.path_with_entry})")
+                        log.debug(f"Image Node with image name {img.name} found in existing material {existingMat.name} by picnum_entry. (picnum:{recovered_picnum_entry.tile_index} center_offset_x:{recovered_picnum_entry.center_offset_x} center_offset_y:{recovered_picnum_entry.center_offset_y} path_with_entry:{recovered_picnum_entry.path_with_entry})")
                         break
             
             if recovered_picnum_entry is None:
@@ -190,49 +225,59 @@ class materialManager:
                         img_file_name = os.path.basename(img.filepath) if img.filepath else None
                         if ((img_file_name is not None) and (img_file_name in image_names_to_check)) or (img.name in image_names_to_check):
                             existing_img = img
-                            log.debug(f"Image Node with image name {img.name} found in existing material {matName} by name.")
+                            log.debug(f"Image Node with image name {img.name} found in existing material {existingMat.name} by name.")
                             break
                         if ((img_file_name is not None) and regexDefault.match(img_file_name)) or regexDefault.match(img.name):
                             existing_img = img
-                            log.debug(f"Image Node with image name {img.name} found in existing material {matName} using regex.")
+                            log.debug(f"Image Node with image name {img.name} found in existing material {existingMat.name} using regex.")
                             break
             
             if existing_img is not None:
-                reused_size = existing_img.size
                 if recovered_picnum_entry is None:
                     recovered_picnum_entry = TextureImporter.get_picnum_entry_from_image(existing_img)
                 if recovered_picnum_entry is not None:
                     reused_picnum_entry = recovered_picnum_entry
                 else:
-                    reused_picnum_entry.image = existing_img
+                    reused_picnum_entry = replace(picnum_entry, image=existing_img)
                     reused_picnum_entry.file_or_entry_length = None
                     existing_img_path = existing_img.filepath
                     if existing_img_path is not None:
                         reused_picnum_entry.file_or_archive_path = existing_img_path
                         reused_picnum_entry.path_is_image_file   = True
             else:
-                log.debug(f"Found existing material \"{matName}\" but no matching image node! file_or_archive_path: {picnum_entry.file_or_archive_path}")
+                log.debug(f"Found existing material \"{existingMat.name}\" but no matching image node! file_or_archive_path: {picnum_entry.file_or_archive_path}")
             
-            self.dimensionsDict[picnum] = reused_size
-            self.materialDict[picnum] = (existingMat, reused_picnum_entry)
-            return (existingMat, reused_picnum_entry)
-        
-        
-        ## Make sure we have at least a fallback image to work with if no texture is available
+            return reused_picnum_entry
+        return picnum_entry
+
+    def __createMaterial(self, picnum, sidedness):
+        matName = self.getMaterialVariantName(picnum, sidedness)
+        existingMat, picnum_entry = self.getMaterialSource(picnum, sidedness)
+        if existingMat is not None:
+            if self.canReuseMaterial(existingMat, picnum, sidedness):
+                return existingMat
+            ## Do not change a user's existing material, even if its name matches.
+            newMat = existingMat.copy()
+            newMat.name = matName
+            newMat.use_backface_culling = self.getBackfaceCulling(sidedness)
+            newMat["build_sidedness"] = sidedness.value
+            return newMat
+
+        ## Share the placeholder image across all variants of a missing tile.
         if picnum_entry.image is None:
-            picnum_entry.image = bpy.data.images.new(
-                name = TextureImporter.getImgName(picnum, map_type=self.bmap.map_type, fallback=True),
-                width = TextureImporter.DEFAULT_TILE_DIM[0],
-                height = TextureImporter.DEFAULT_TILE_DIM[1],
-                alpha = True,
-            )
-        
-        
+            if picnum not in self.fallbackImages:
+                self.fallbackImages[picnum] = bpy.data.images.new(
+                    name=TextureImporter.getImgName(picnum, map_type=self.bmap.map_type, fallback=True),
+                    width=TextureImporter.DEFAULT_TILE_DIM[0],
+                    height=TextureImporter.DEFAULT_TILE_DIM[1], alpha=True)
+            picnum_entry = replace(picnum_entry, image=self.fallbackImages[picnum])
+
         ## Create new material
         newMat = bpy.data.materials.new(name=matName)
         newMat.use_nodes = True
         newMat.blend_method = 'CLIP'
-        newMat.use_backface_culling = self.useBackfaceCulling
+        newMat.use_backface_culling = self.getBackfaceCulling(sidedness)
+        newMat["build_sidedness"] = sidedness.value
         
         ## Remove all nodes in the materials node tree
         for node in newMat.node_tree.nodes:
@@ -324,29 +369,20 @@ class materialManager:
                 newMat.node_tree.links.new(nodeImg.outputs["Color"], nodeMix.inputs["Color1"])
             newMat.node_tree.links.new(nodeMix.outputs["Color"], nodePbr.inputs["Base Color"])
         
-        self.dimensionsDict[picnum] = picnum_entry.image.size
-        self.materialDict[picnum] = (newMat, picnum_entry)
-        return (newMat, picnum_entry)
-    
-    def getMatAndPicnumEntry(self, picnum: int) -> Tuple[bpy.types.Material, Optional[PicnumEntry]]:
-        (mat, picnum_entry) = self.materialDict.get(picnum, (None, None))
-        if mat is None:
-            (mat, picnum_entry) = self.__createMaterial(picnum)
-        return (mat, picnum_entry)
-    
-    def getMaterial(self, picnum: int) -> bpy.types.Material:
-        (mat, picnum_entry) = self.getMatAndPicnumEntry(picnum)
-        return mat
-    
-    def getPicnumEntry(self, picnum: int) -> Optional[PicnumEntry]:
-        (mat, picnum_entry) = self.getMatAndPicnumEntry(picnum)
-        return picnum_entry
-    
-    def hasTexture(self, picnum: int) -> bool:
-        (mat, picnum_entry) = self.getMatAndPicnumEntry(picnum)
-        return bool(picnum_entry and picnum_entry.image is not None)
-    
-    def getDimensions(self, picnum):
-        if picnum not in self.materialDict:
-            self.__createMaterial(picnum)
-        return self.dimensionsDict.get(picnum, TextureImporter.DEFAULT_TILE_DIM)
+        return newMat
+
+    def getMaterial(self, picnum: int, sidedness=Sidedness.EITHER) -> bpy.types.Material:
+        key = (picnum, sidedness.forMaterial())
+        if key not in self.materialDict:
+            self.materialDict[key] = self.__createMaterial(*key)
+        return self.materialDict[key]
+
+    def getPicnumEntry(self, picnum: int, sidedness=Sidedness.EITHER) -> Optional[PicnumEntry]:
+        return self.getMaterialSource(picnum, sidedness)[1]
+
+    def hasTexture(self, picnum: int, sidedness=Sidedness.EITHER) -> bool:
+        return self.getPicnumEntry(picnum, sidedness).image is not None
+
+    def getDimensions(self, picnum, sidedness=Sidedness.EITHER):
+        entry = self.getPicnumEntry(picnum, sidedness)
+        return entry.image.size if entry.image is not None else TextureImporter.DEFAULT_TILE_DIM

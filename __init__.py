@@ -259,6 +259,13 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
                        "A small offset like 0.01 m is enough in many cases"),
         default = 0,
         unit = 'LENGTH')
+    backfaceCulling : bpy.props.EnumProperty(
+        name="Backface Culling",
+        items = [
+            ('AUTO', "Automatic", "Respect BUILD sidedness; leave neutral geometry double-sided"),
+            ('NEUTRAL', "Cull Neutral Geometry", "Also cull back faces of neutral geometry; preserve explicit sidedness"),
+        ],
+        default = 'AUTO')
     useUserArt : bpy.props.BoolProperty(
         name="Use Priority/Mod Folder",
         description = ("If a Priority/Mod texture folder is specified in the Add-on preferences you can use this option to enable or disable the usage of Priority/Mod textures.\n"
@@ -271,7 +278,7 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         default = False)
     reuseExistingMaterials : bpy.props.BoolProperty(
         name="Reuse Materials",
-        description = ("If enabled, materials that already exist in the blend file, having the same name as this Add-on would create, will be reused instead of creating new ones.\n"
+        description = ("If enabled, compatible existing materials with the expected names will be reused. Materials requiring different sidedness or culling will be copied, not modified.\n"
                        "If disabled, new materials will be created with a suffix"),
         default = True)
     shadeToVertexColors : bpy.props.BoolProperty(
@@ -286,10 +293,6 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         name="Procedural Material Effects",
         description = ("If enabled, additional shader nodes will be created in materials to add procedural details.\n"
                        "This works best with \"Pixel Shading\" disabled"),
-        default = False)
-    useBackfaceCulling : bpy.props.BoolProperty(
-        name="Use Back Face Culling",
-        description = ("If enabled, use back-face culling in created materials to hide the back side of faces"),
         default = False)
     heuristicWallSearch : bpy.props.BoolProperty(
         name="Heuristic Wall Search",
@@ -394,6 +397,7 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         lines.extend(["", "Import options", "--------------",
                       f"Skip Invalid Geometry: {self.ignoreErrors}",
                       f"Heuristic Wall Search: {self.heuristicWallSearch}",
+                      "Backface Culling: " + ("Cull Neutral Geometry" if self.backfaceCulling == 'NEUTRAL' else "Automatic"),
                       f"Split Sectors: {self.splitSectors}; Split Walls: {self.splitWalls}; Split Sky: {self.splitSky}",
                       "", "Import details", "--------------"])
         lines.extend(details or ["No map statistics available."])
@@ -480,7 +484,7 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
                 self.sampleClosestTexel,
                 self.shadeToVertexColors,
                 self.proceduralMaterialEffects,
-                self.useBackfaceCulling
+                self.backfaceCulling == 'NEUTRAL'
             )
             prefix = f"{self.objectPrefix}_" if self.objectPrefix else ""
             importer = buildmap_importer.BuildMapImporter(bmap, matManager, context, mapCollection, prefix)

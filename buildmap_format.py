@@ -43,6 +43,17 @@ class MapType(Enum):
 
 
 
+class Sidedness(Enum):
+    EITHER = "EITHER"
+    ONE_SIDED = "ONE_SIDED"
+    TWO_SIDED = "TWO_SIDED"
+    UNKNOWN = "UNKNOWN"
+
+    def forMaterial(self):
+        ## Preserve uncertainty in the source classification, not as a fourth material.
+        return Sidedness.TWO_SIDED if self is Sidedness.UNKNOWN else self
+
+
 class BuildSector:
     def __init__(self):
         self.data        = None
@@ -102,6 +113,9 @@ class BuildSector:
 
         def isCeiling(self):
             return self.type is self.bmap.Level.CEILING
+
+        def getSidedness(self):
+            return Sidedness.EITHER
 
         def getPicNum(self):
             return self.sector.data.floorpicnum if self.isFloor() else self.sector.data.ceilingpicnum
@@ -245,6 +259,37 @@ class BuildWall:
         else:
             return f"{prefix}Sector_{self.sector.sectorIndex:03d}_SctWall_{self.indexInSector:03d}"
     
+    def getMaskedNeighbor(self):
+        ## Masking requires an actual, reciprocal portal with reversed endpoints.
+        ## Do not invent a masked portal from heuristic coordinates alone.
+        neighbor = self.getNeighborWall()
+        if (neighbor is None or neighbor.sector is self.sector or
+                self.data.nextwall != neighbor.indexInMap or
+                self.data.nextsector != neighbor.sector.sectorIndex or
+                neighbor.data.nextwall != self.indexInMap or
+                neighbor.data.nextsector != self.sector.sectorIndex or
+                neighbor.getNeighborWall() is not self):
+            return None
+        end = self.getPoint2Wall()
+        neighborEnd = neighbor.getPoint2Wall()
+        if (end is None or neighborEnd is None or
+                (self.data.x, self.data.y) != (neighborEnd.data.x, neighborEnd.data.y) or
+                (end.data.x, end.data.y) != (neighbor.data.x, neighbor.data.y)):
+            return None
+        return neighbor
+
+    def hasMasking(self):
+        return (self.data.cstat & 48) == 16
+
+    def hasMatchingMask(self, neighbor):
+        ## Conservative equivalence: reverse wall direction and X flip cancel.
+        ## Ignore blocking, bottom swap and other non-rendering flags.
+        a, b = self.data, neighbor.data
+        return (neighbor.hasMasking() and
+                ((a.cstat ^ b.cstat) & (4 | 8 | 128 | 256 | 512 | 4096)) == 8 and
+                (a.overpicnum, a.shade, a.pal, a.xrepeat, a.yrepeat, a.xpanning, a.ypanning) ==
+                (b.overpicnum, b.shade, b.pal, b.xrepeat, b.yrepeat, b.xpanning, b.ypanning))
+
     def getWallParts(self):
         if len(self.wallParts) > 0:
             return self.wallParts
@@ -257,10 +302,19 @@ class BuildWall:
                 ## In case a neighbor sector exists we must create a second wall part.
                 ## A Wall that connects to another Sector is a "red" wall that has a bottom and a top part.
                 self.wallParts.append(self.WallPart(self, neighborSector, isRedTopWall=True))
+            if self.hasMasking() and self.length != 0:
+                neighbor = self.getMaskedNeighbor()
+                if neighbor is None:
+                    log.warning(f"Wall {self.indexInMap} in sector {self.sector.sectorIndex}: masking without a valid reciprocal portal; skipped.")
+                else:
+                    twoSided = self.hasMatchingMask(neighbor)
+                    if not twoSided or self.indexInMap < neighbor.indexInMap:
+                        self.wallParts.append(self.WallPart(self, neighborSector, isRedTopWall=False,
+                                                           isMasked=True, twoSided=twoSided))
             return self.wallParts
 
     class WallPart:
-        def __init__(self, parentWall, neighborSector, isRedTopWall):
+        def __init__(self, parentWall, neighborSector, isRedTopWall, isMasked=False, twoSided=False):
             self.wall         = parentWall
             self.bmap         = self.wall.bmap
             self.vertices     = []
@@ -270,7 +324,19 @@ class BuildWall:
             self.alignTexZ    = 0
             self.neighborSector = neighborSector
             self.zBottom      = None
-            
+            self.twoSided     = twoSided
+
+            if isMasked:
+                self.wallType = self.bmap.WallType.MASKED
+                own = self.wall.sector
+                self.zBottom = own.getFloor().zScal
+                if self.wall.getTexAlignFlag():
+                    self.alignTexZ = min(own.getFloor().zScal, neighborSector.getFloor().zScal)
+                else:
+                    self.alignTexZ = max(own.getCeiling().zScal, neighborSector.getCeiling().zScal)
+                self.vertices = self.getMaskedVertices()
+                return
+
             if not isRedTopWall:
                 self.sectBotLevel = self.wall.sector.getFloor()
                 if self.neighborSector is None:
@@ -307,7 +373,51 @@ class BuildWall:
                 self.vertices.append(Vector(( point2Wall.xScal, point2Wall.yScal, self.sectTopLevel.getHeightAtPos(point2Wall.xScal, point2Wall.yScal) )))
                 self.vertices.append(Vector(( self.wall.xScal,  self.wall.yScal,  self.sectTopLevel.getHeightAtPos(self.wall.xScal,  self.wall.yScal)  )))
         
+        def getMaskedVertices(self):
+            ## Work in (t, z), with t along the directed wall and BUILD Z down.
+            ## Clip a bounding rectangle against both ceilings and both floors.
+            ## All four height functions are linear along a wall, even for slopes.
+            start, end = self.wall, self.wall.getPoint2Wall()
+            if end is None or self.wall.length == 0:
+                return []
+            bounds = []
+            for sector in (start.sector, self.neighborSector):
+                for level in (sector.getFloor(), sector.getCeiling()):
+                    bounds.append((level.getHeightAtPos(start.xScal, start.yScal),
+                                   level.getHeightAtPos(end.xScal, end.yScal),
+                                   1 if level.isCeiling() else -1))
+            top = min(min(a, b) for a, b, _ in bounds)
+            bottom = max(max(a, b) for a, b, _ in bounds)
+            polygon = [(0.0, bottom), (1.0, bottom), (1.0, top), (0.0, top)]
+            for z0, z1, sign in bounds:
+                clipped = []
+                for i, current in enumerate(polygon):
+                    prev = polygon[i - 1]
+                    dPrev = sign * (prev[1] - (z0 + (z1 - z0) * prev[0]))
+                    dCurr = sign * (current[1] - (z0 + (z1 - z0) * current[0]))
+                    if dPrev * dCurr < 0:
+                        ratio = dPrev / (dPrev - dCurr)
+                        clipped.append((prev[0] + (current[0] - prev[0]) * ratio,
+                                        prev[1] + (current[1] - prev[1]) * ratio))
+                    if dCurr >= 0:
+                        clipped.append(current)
+                polygon = clipped
+            ## Reject closed/degenerate openings and float-rounding duplicate vertices.
+            vertices = []
+            for t, z in polygon:
+                vertex = Vector((start.xScal + (end.xScal - start.xScal) * t,
+                                 start.yScal + (end.yScal - start.yScal) * t, z))
+                if vertex not in vertices:
+                    vertices.append(vertex)
+            if len(vertices) < 3:
+                return []
+            area = sum((vertices[i] - vertices[0]).cross(vertices[i + 1] - vertices[0]).length
+                       for i in range(1, len(vertices) - 1))
+            return vertices if area > 0 else []
+
         def getClippedVertices(self):
+            if self.wallType == self.bmap.WallType.MASKED:
+                return self.vertices
             cverts = []
             if self.wall.length == 0 or len(self.vertices) != 4:
                 return cverts
@@ -351,7 +461,14 @@ class BuildWall:
                     return neighborWall
             return self.wall
 
+        def getSidedness(self):
+            if self.wallType == self.bmap.WallType.MASKED:
+                return Sidedness.TWO_SIDED if self.twoSided else Sidedness.ONE_SIDED
+            return Sidedness.EITHER
+
         def getPicNum(self):
+            if self.wallType == self.bmap.WallType.MASKED:
+                return max(0, self.wall.data.overpicnum)
             return self.getTextureSourceWall().data.picnum
         
         def getShadeColor(self):
@@ -362,6 +479,8 @@ class BuildWall:
                 return self.wall.getName(useIndexInMap, prefix)+"_Bot"
             elif self.wallType == self.bmap.WallType.REDTOP:
                 return self.wall.getName(useIndexInMap, prefix)+"_Top"
+            elif self.wallType == self.bmap.WallType.MASKED:
+                return self.wall.getName(useIndexInMap, prefix)+"_Masked"
             else:
                 return self.wall.getName(useIndexInMap, prefix)
 
@@ -416,11 +535,18 @@ class BuildSprite:
         ## cstat bit 7: 1 = Real centered centering, 0 = foot center
         return (self.data.cstat & 128) != 0
     
+    def getSidedness(self):
+        if self.isFaceSprite():
+            return Sidedness.TWO_SIDED  ## Static substitute for a billboard.
+        if self.isWallSprite() or self.isFloorSprite():
+            return Sidedness.ONE_SIDED if self.data.cstat & 64 else Sidedness.TWO_SIDED
+        return Sidedness.UNKNOWN
+
     def getDataKey(self):
         ## This must return a key that is individual for every aspect of a Sprite
         ## that makes it neccessary to have a separate Datablock.
         ## So that when used for a dictionary we can reuse existing datablocks when they make no difference to the sprite.
-        return (self.data.picnum, self.isFlippedX(), self.isFlippedY(), self.isFloorSprite(), self.isRealCentered())
+        return (self.data.picnum, self.isFlippedX(), self.isFlippedY(), self.isFloorSprite(), self.isRealCentered(), self.getSidedness().forMaterial())
     
     def isEffectSprite(self):
         if self.bmap.is_blood_map:
@@ -674,6 +800,7 @@ class BuildMapBase(ABC):
         WHITE  = 0  ## simple "white wall" (wall that is not connecting to another sector)
         REDBOT = 1  ## bottom portion of "red wall" (bottom portion of wall that is connecting to another sector)
         REDTOP = 2  ## top portion of "red wall" (top portion of wall that is connecting to another sector)
+        MASKED = 3  ## masked surface inside the shared portal
     
     class _MapData:
         def __init__(self):

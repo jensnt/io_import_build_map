@@ -79,7 +79,7 @@ The following Import Options are available:
   - If enabled, the Add-on will first search for .png and .jpg files, prioritizing them over native game .art files.
     This is not encouraged because native game .art files offer additional meta information used e.g. for correct sprite offsets.
 - **Reuse Materials**
-  - If enabled, materials that already exist in the blend file, having the same name as this Add-on would create, will be reused instead of creating new ones.  
+  - If enabled, compatible materials that already exist in the blend file under the expected names will be reused. Existing materials are not modified; a variant is copied if different sidedness or culling is required.
     If disabled, new materials will be created with a suffix.
 - **Shade to Vertex Colors**
   - Save Ceiling, Floor, Wall and Sprite Shade values as Vertex Color Attributes and use those in created Materials.
@@ -88,8 +88,10 @@ The following Import Options are available:
 - **Procedural Material Effects**
   - If enabled, additional shader nodes will be created in materials to add procedural details.  
     This works best with "Pixel Shading" disabled.
-- **Use Back Face Culling**
-  - If enabled, use back-face culling in created materials to hide the back side of faces.
+- **Backface Culling**
+  - **Automatic** (default): Respect BUILD sidedness. Ordinary sector geometry remains double-sided for editing.
+  - **Cull Neutral Geometry**: Also hide the back faces of ordinary sector geometry. Explicitly one- or two-sided surfaces retain their sidedness in both modes.
+  - Material names retain their usual form for neutral geometry; explicit sidedness uses `_OneSided` or `_TwoSided`. Material variants share their texture images.
 - **Heuristic Wall Search**
   - Try to find neighboring walls between sectors based on their position.  
     This might fix errors in the map but can also introduce errors.
