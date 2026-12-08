@@ -39,6 +39,7 @@ class BuildMapImporter:
         self.mapCollection = mapCollection
         self.objectPrefix  = objectPrefix
         self.wm            = self.context.window_manager
+        self.npotPhaseCorrections = 0
     
     def saveMapCustomProps(self, obj):
         if (self.bmap is not None) and (obj is not None):
@@ -442,17 +443,21 @@ class BuildMapImporter:
     
     
     @staticmethod
-    def legacyNPOTSamplingDiffers(width, height, yMin, yMax):
+    def legacyNPOTPhaseOffset(width, height, yMin, yMax):
+        ## Return the Y offset in pixels, or None outside the supported phase-only interval.
         if width <= 0 or height <= 0 or (height & (height - 1)) == 0 or yMax <= yMin:
-            return False
+            return 0
         period = 1 << (height - 1).bit_length()
         periodStart = math.floor(yMin / period) * period
-        ## Rows agree only when the legacy and actual repeat phases agree.
-        ## The padded part additionally advances one column (unless width is 1).
+        ## A single period has a constant phase; its padded part advances one column
+        ## (unless width is 1). Do not correct faces spanning that boundary.
         matchingEnd = periodStart + (height if width > 1 else period)
-        return periodStart % height != 0 or yMax > matchingEnd
+        if yMax > matchingEnd:
+            return None
+        return periodStart % height
 
-    def getLegacyNPOTReview(self, wPart, uvs):
+    def correctLegacyNPOTMapping(self, wPart, uvs):
+        ## Adjust this face's UVs in place; return a review notice if unresolved.
         if wPart.isSky():
             return None
         picnum = wPart.getPicNum()
@@ -475,7 +480,15 @@ class BuildMapImporter:
         ys = [-uv[0 if rotated else 1] * effectiveHeight for uv in uvs]
         ## Ignore rounding noise at texel boundaries, not ordinary subpixel ranges.
         yMin, yMax = round(min(ys), 6), round(max(ys), 6)
-        if not self.legacyNPOTSamplingDiffers(effectiveWidth, effectiveHeight, yMin, yMax):
+        offset = self.legacyNPOTPhaseOffset(effectiveWidth, effectiveHeight, yMin, yMax)
+        if offset == 0:
+            return None
+        ## Only correct known native ART dimensions and unrotated walls automatically.
+        if offset is not None and dimensionSource == "ART" and not entry.path_is_image_file and not rotated:
+            uvs[:] = [(u, v + offset / effectiveHeight) for u, v in uvs]
+            self.npotPhaseCorrections += 1
+            log.debug("Corrected legacy NPOT phase: sector=%d, wall=%d, part=%s, tile=%d, V offset=%d px",
+                      wPart.wall.sector.sectorIndex, wPart.wall.indexInMap, wPart.wallType.name, picnum, offset)
             return None
         period = 1 << (effectiveHeight - 1).bit_length()
         return (f"sector={wPart.wall.sector.sectorIndex}, wall={wPart.wall.indexInMap}, "
@@ -550,14 +563,16 @@ class BuildMapImporter:
                     if splitThisWall:
                         objCrtrWall = self.meshObjectCreator(self.matManager, name=wPart.getName(prefix=self.objectPrefix), shadeToVertexColors=shadeToVertexColors)
                     face = list()
+                    faceUVs = list()
                     for vert in wPart.getClippedVertices():
                         objCrtrWall.verts.append(Vector((vert.x, vert.y*-1, vert.z*-1)))
-                        objCrtrWall.vertUVs.append(self.calculateWallUVCoords(wPart, vert))
+                        faceUVs.append(self.calculateWallUVCoords(wPart, vert))
                         face.append(objCrtrWall.vertIdx)
                         objCrtrWall.vertIdx += 1
                     if len(face) > 0:
                         objCrtrWall.addFace(face, wPart.getPicNum(), wPart.getShadeColor())
-                        review = self.getLegacyNPOTReview(wPart, objCrtrWall.vertUVs[-len(face):])
+                        review = self.correctLegacyNPOTMapping(wPart, faceUVs)
+                        objCrtrWall.vertUVs.extend(faceUVs)
                         if review is not None:
                             objCrtrWall.npotReviews.append((len(objCrtrWall.faces) - 1, review))
                     if splitThisWall:

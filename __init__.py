@@ -491,7 +491,8 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
             objects = list(mapCollection.all_objects)
             details.extend([f"Created objects: {len(objects)}",
                             f"Mesh faces (including instances): {sum(len(obj.data.polygons) for obj in objects if obj.type == 'MESH')}",
-                            f"Material entries: {len(matManager.materialDict)}"])
+                            f"Material entries: {len(matManager.materialDict)}",
+                            f"Legacy NPOT phase corrections: {importer.npotPhaseCorrections}"])
             wm.progress_update(1)
             return {'FINISHED'}
         finally:
