@@ -330,6 +330,10 @@ class BuildMapImporter:
     def calculateSectorUVCoords(self, level, xCoord, yCoord):
         picDimX,picDimY = self.matManager.getDimensions(level.getPicNum())
         panX,panY       = level.getTexPanning()
+        ## BUILD sector panning uses the floor power of two (minimum 2 pixels).
+        if not level.isParallaxing():
+            panX *= (1 << max(1, int(picDimX).bit_length() - 1)) / picDimX
+            panY *= (1 << max(1, int(picDimY).bit_length() - 1)) / picDimY
         expFactor       = level.getTexExpansion()
         uvXFactor       = float(32)/picDimX * expFactor
         uvYFactor       = float(32)/picDimY * expFactor
