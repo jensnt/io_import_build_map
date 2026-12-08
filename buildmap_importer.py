@@ -629,6 +629,6 @@ class BuildMapImporter:
 
             for faceIndex, review in self.npotReviews:
                 log.info("Legacy NPOT sampling review: object=%r, face=%d, %s",
-                         self.obj.name, faceIndex, review)
+                         self.obj.name, faceIndex, review, extra={"import_review": True})
 
             return self.obj

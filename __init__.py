@@ -44,6 +44,8 @@ if "bpy" in locals():
 import io
 import logging
 import os
+import textwrap
+import time
 
 import bpy
 from bpy.app import version as blender_version
@@ -317,9 +319,24 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         return prefs_textureFolder
     
     def execute(self, context):
+        startTime = time.perf_counter()
+        result = {'FAILED'}
+        details = []
+        diagnostics = {"Errors": [], "Warnings": [], "Review notices": []}
+
+        def collectDiagnostic(record):
+            if record.levelno >= logging.ERROR:
+                diagnostics["Errors"].append(record.getMessage())
+            elif record.levelno >= logging.WARNING:
+                diagnostics["Warnings"].append(record.getMessage())
+            elif getattr(record, "import_review", False):
+                diagnostics["Review notices"].append(record.getMessage())
+            return True
+
         with io.StringIO() as log_buffer:
             handler = logging.StreamHandler(log_buffer)
             handler.setLevel(logging.DEBUG)
+            handler.addFilter(collectDiagnostic)
             handler.setFormatter(logging.Formatter(
                 '%(asctime)s %(levelname)8s %(name)s %(message)s'))
             previous_level = log.level
@@ -335,7 +352,7 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
                 log.info("Importing map: %s", self.filepath)
                 log.info("Skip Invalid Geometry: %s; Heuristic Wall Search: %s",
                          self.ignoreErrors, self.heuristicWallSearch)
-                result = self._execute_import(context)
+                result = self._execute_import(context, details)
                 log.info("Import result: %s", ", ".join(sorted(result)))
                 return result
             except Exception:
@@ -348,15 +365,57 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
                 if console_handler is not None:
                     log.removeHandler(console_handler)
                     console_handler.close()
+                logName = "Not available"
                 try:
                     text = bpy.data.texts.new(f"{os.path.basename(self.filepath)}_Import_Log")
                     text.use_fake_user = True
                     text.write(log_buffer.getvalue())
                     text.cursor_set(0)
+                    logName = text.name
                 except Exception:
                     log.exception("Could not save import log to a Text datablock")
+                try:
+                    self._write_import_summary(result, details, diagnostics, logName,
+                                               time.perf_counter() - startTime)
+                except Exception:
+                    log.exception("Could not save import summary to a Text datablock")
 
-    def _execute_import(self, context):
+    def _write_import_summary(self, result, details, diagnostics, logName, elapsed):
+        lines = ["BUILD Map Importer - Import Summary", "=" * 35, "",
+                 f"Map: {os.path.basename(self.filepath)}",
+                 f"Status: {', '.join(sorted(result))}",
+                 f"Duration: {elapsed:.2f} s",
+                 f"Detailed log: {logName}", "",
+                 "Attention", "---------"]
+        for category, messages in diagnostics.items():
+            lines.append(f"{category}: {len(messages)}")
+        if 'FINISHED' in result and diagnostics["Errors"]:
+            lines.append("Import finished despite logged errors. Check for missing geometry or data.")
+        lines.extend(["", "Import options", "--------------",
+                      f"Skip Invalid Geometry: {self.ignoreErrors}",
+                      f"Heuristic Wall Search: {self.heuristicWallSearch}",
+                      f"Split Sectors: {self.splitSectors}; Split Walls: {self.splitWalls}; Split Sky: {self.splitSky}",
+                      "", "Import details", "--------------"])
+        lines.extend(details or ["No map statistics available."])
+        for category, messages in diagnostics.items():
+            if not messages:
+                continue
+            lines.extend(["", category, "-" * len(category)])
+            ## Keep repeated errors and warnings short; retain all review locations.
+            limit = len(messages) if category == "Review notices" else 5
+            for message in messages[:limit]:
+                lines.append(textwrap.fill(message, width=100, initial_indent="- ",
+                                           subsequent_indent="  ", break_long_words=False,
+                                           break_on_hyphens=False))
+            if len(messages) > limit:
+                lines.append(f"... {len(messages) - limit} more; see detailed log.")
+        lines.extend(["", "Object names and face indices refer to the imported scene before editing."])
+        text = bpy.data.texts.new(f"{os.path.basename(self.filepath)}_Import_Summary")
+        text.use_fake_user = True
+        text.write("\n".join(lines) + "\n")
+        text.cursor_set(0)
+
+    def _execute_import(self, context, details):
         wm = context.window_manager
         wm.progress_begin(0, 1)
         wm.progress_update(0)
@@ -373,6 +432,13 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
             self.report({'ERROR'}, f"Parsing file failed! Exception: {e}")
             return {'CANCELLED'}
         else:
+            version = str(bmap.data.mapversion_major)
+            if bmap.data.mapversion_minor is not None:
+                version += f".{bmap.data.mapversion_minor}"
+            details.extend([f"Map format: {bmap.map_type.name} {version}",
+                            f"Valid sectors: {len(bmap.getSectors())} / {bmap.data.numsectors}",
+                            f"Usable wall records: {len(bmap.getWalls())} / {bmap.data.numwalls}",
+                            f"Source sprites: {bmap.data.numsprites}"])
             if bmap.is_blood_map:
                 log.debug("Using Blood Texture Folders.")
                 self.selectedTextureFolder = self._get_texture_folder(addon_prefs.bloodTextureFolder, "Blood")
@@ -397,8 +463,14 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
             log.debug(f"picnum_dict {len(picnum_dict)}: {picnum_dict}")
             log.info(f"Found {len(picnum_dict)} textures of {required_picnums_count} required by {os.path.basename(self.filepath)}. Remaining: {len(remaining_picnums)}")
             
+            details.append(f"Textures found: {len(picnum_dict)} / {required_picnums_count}")
+            if remaining_picnums:
+                details.append(f"Missing texture tiles: {len(remaining_picnums)}")
+                details.append("Missing tile numbers: " + ", ".join(map(str, sorted(remaining_picnums))))
+
             mapCollection = bpy.data.collections.new(os.path.basename(self.filepath))
             context.collection.children.link(mapCollection)
+            details.append(f"Map collection: {mapCollection.name}")
             matManager = buildmap_materialmanager.materialManager(
                 bmap,
                 picnum_dict,
@@ -416,6 +488,10 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
             importer.addSprites(self.wallSpriteOffset, self.scaleSpritesLikeInGame, self.shadeToVertexColors)
             importer.addMapGeometry(self.splitSectors, self.splitWalls, self.splitSky, self.shadeToVertexColors)
             log.debug("Number of Materials: %s" % len(matManager.materialDict))
+            objects = list(mapCollection.all_objects)
+            details.extend([f"Created objects: {len(objects)}",
+                            f"Mesh faces (including instances): {sum(len(obj.data.polygons) for obj in objects if obj.type == 'MESH')}",
+                            f"Material entries: {len(matManager.materialDict)}"])
             wm.progress_update(1)
             return {'FINISHED'}
         finally:
