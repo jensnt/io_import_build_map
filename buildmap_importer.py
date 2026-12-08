@@ -210,6 +210,36 @@ class BuildMapImporter:
         self.saveMapCustomProps(obj)
     
     
+    def calculateSpriteCenterOffsets(self, sprite, dims):
+        ## ART center offsets and signed MAP offsets are measured in tile pixels.
+        entry = self.matManager.getPicnumEntry(sprite.data.picnum)
+        offX, offY = 0, 0
+        if entry is not None and entry.art_picanm_available:
+            offX = entry.center_offset_x or 0
+            offY = entry.center_offset_y or 0
+
+        ## Alignment 3 encodes slope in xoffset/yoffset in EDuke32, not a displacement.
+        if (sprite.data.cstat & 48) != 48:
+            offX += sprite.data.xoffset
+            offY += sprite.data.yoffset
+        if sprite.isFlippedX():
+            offX = -offX
+        if sprite.isFlippedY() and not sprite.isFaceSprite():
+            offY = -offY
+
+        ## Local mesh axes: X offset along Y; Y offset along X (floor) or Z.
+        ## BUILD centers odd tile spans at integer texel coordinates.
+        if sprite.isFloorSprite():
+            offX -= (int(dims[0]) % 2) * 0.5
+            offY -= (int(dims[1]) % 2) * 0.5
+        else:
+            offX = -offX
+            if sprite.isFaceSprite() or sprite.isWallSprite():
+                offX += (int(dims[0]) % 2) * 0.5
+                if sprite.isRealCentered():
+                    offY -= (int(dims[1]) % 2) * 0.5
+        return offX / 32, offY / 32
+
     def addSprites(self, wallSpriteOffset, scaleSpritesLikeInGame=True, shadeToVertexColors=True):
         log.debug(f"Adding Sprites")
         spriteCollection = bpy.data.collections.new(f"{self.objectPrefix}Sprites")
@@ -260,20 +290,17 @@ class BuildMapImporter:
             else:
                 collection = spriteCollection
             
-            spriteWithEqualData = spriteCache.get(sprite.getDataKey(), None)
+            dims = self.matManager.getDimensions(sprite.data.picnum)
+            coff_x, coff_y = self.calculateSpriteCenterOffsets(sprite, dims)
+            ## Only share meshes with identical effective offsets (origins stay at MAP positions).
+            spriteKey = (*sprite.getDataKey(), coff_x, coff_y)
+            spriteWithEqualData = spriteCache.get(spriteKey, None)
             if spriteWithEqualData is None:
                 objCrtr = self.meshObjectCreator(self.matManager, name=sprite.getName(prefix=self.objectPrefix), shadeToVertexColors=shadeToVertexColors)
-                dims = self.matManager.getDimensions(sprite.data.picnum)
                 scale_x = dims[0] / 64.0
                 scale_y = dims[1] / 64.0
                 flip_x = sprite.isFlippedX()
                 flip_y = sprite.isFlippedY()
-                coff_x = 0.0 # - (scale_x % 2) / 64
-                coff_y = 0.0 # - (scale_y % 2) / 64
-                picnum_entry = self.matManager.getPicnumEntry(sprite.data.picnum)
-                if ((picnum_entry is not None) and picnum_entry.art_picanm_available and (picnum_entry.center_offset_x is not None) and (picnum_entry.center_offset_y is not None)):
-                    coff_x -= picnum_entry.center_offset_x / 32 * (-1.0 if flip_x else 1.0)
-                    coff_y += picnum_entry.center_offset_y / 32 * (-1.0 if flip_y else 1.0)
                 
                 if sprite.isFloorSprite():
                     objCrtr.verts = [Vector((-1 * scale_y + coff_y, -1 * scale_x + coff_x, 0)),
@@ -296,7 +323,7 @@ class BuildMapImporter:
                 objCrtr.addFace([0, 1, 2, 3], sprite.data.picnum, sprite.getShadeColor())
                 objCrtr.vertUVs = [(1-ifx, ify), (1-ifx, 1-ify), (ifx, 1-ify), (ifx, ify)]
                 newObj = objCrtr.create(collection)
-                spriteCache[sprite.getDataKey()] = newObj
+                spriteCache[spriteKey] = newObj
             else:
                 ## Create a new Object linked to existing data
                 newObj = bpy.data.objects.new(sprite.getName(prefix=self.objectPrefix), spriteWithEqualData.data)
