@@ -215,7 +215,7 @@ class BuildMapImporter:
     
     def calculateSpriteCenterOffsets(self, sprite, dims):
         ## ART center offsets and signed MAP offsets are measured in tile pixels.
-        entry = self.matManager.getPicnumEntry(sprite.data.picnum, sprite.getSidedness())
+        entry = self.matManager.getPicnumEntry(*sprite.getMaterialArgs())
         offX, offY = 0, 0
         if entry is not None and entry.art_picanm_available:
             offX = entry.center_offset_x or 0
@@ -294,7 +294,7 @@ class BuildMapImporter:
                 collection = spriteCollection
             
             sidedness = sprite.getSidedness()
-            dims = self.matManager.getDimensions(sprite.data.picnum, sidedness)
+            dims = self.matManager.getDimensions(*sprite.getMaterialArgs())
             coff_x, coff_y = self.calculateSpriteCenterOffsets(sprite, dims)
             ## Only share meshes with identical effective offsets (origins stay at MAP positions).
             spriteKey = (*sprite.getDataKey(), coff_x, coff_y)
@@ -325,8 +325,8 @@ class BuildMapImporter:
                 ifx = int(flip_x)
                 ify = int(flip_y)
                 flipped = sprite.isFloorSprite() and flip_y and sidedness is Sidedness.ONE_SIDED
-                objCrtr.addFace([0, 1, 2, 3], sprite.data.picnum, sprite.getShadeColor(),
-                                flipped=flipped, sidedness=sidedness)
+                objCrtr.addFace([0, 1, 2, 3], sprite.getMaterialArgs(), sprite.getShadeColor(),
+                                flipped=flipped)
                 objCrtr.vertUVs = [(1-ifx, ify), (1-ifx, 1-ify), (ifx, 1-ify), (ifx, ify)]
                 newObj = objCrtr.create(collection)
                 spriteCache[spriteKey] = newObj
@@ -348,7 +348,7 @@ class BuildMapImporter:
                 newObj.location.x += xoffset
                 newObj.location.y += yoffset
             
-            if not self.matManager.hasTexture(sprite.data.picnum, sidedness):
+            if not self.matManager.hasTexture(*sprite.getMaterialArgs()):
                 colNoTextureSprites.objects.link(newObj)
             
             self.saveSpriteCustomProps(sprite, newObj)
@@ -361,7 +361,7 @@ class BuildMapImporter:
     
     
     def calculateSectorUVCoords(self, level, xCoord, yCoord):
-        picDimX,picDimY = self.matManager.getDimensions(level.getPicNum(), level.getSidedness())
+        picDimX,picDimY = self.matManager.getDimensions(*level.getMaterialArgs())
         panX,panY       = level.getTexPanning()
         ## BUILD sector panning uses the floor power of two (minimum 2 pixels).
         if not level.isParallaxing():
@@ -422,7 +422,7 @@ class BuildMapImporter:
         wall = wPart.wall
         texWall = wPart.getTextureSourceWall()
         alignTexZ = wPart.alignTexZ * -1
-        picDimX, picDimY = self.matManager.getDimensions(wPart.getPicNum(), wPart.getSidedness())
+        picDimX, picDimY = self.matManager.getDimensions(*wPart.getMaterialArgs())
         
         # if the 90°-rotation flag is set, swap texture width and height
         if texWall.getTexRotate():
@@ -498,12 +498,12 @@ class BuildMapImporter:
         if wPart.isSky():
             return None
         picnum = wPart.getPicNum()
-        width, height = self.matManager.getDimensions(picnum, wPart.getSidedness())
+        width, height = self.matManager.getDimensions(*wPart.getMaterialArgs())
         rotated = wPart.getTextureSourceWall().getTexRotate()
         effectiveWidth, effectiveHeight = (height, width) if rotated else (width, height)
         if effectiveHeight <= 0 or (effectiveHeight & (effectiveHeight - 1)) == 0:
             return None
-        entry = self.matManager.getPicnumEntry(picnum, wPart.getSidedness())
+        entry = self.matManager.getPicnumEntry(*wPart.getMaterialArgs())
         if entry is None or entry.image is None or not entry.file_or_archive_path:
             return None
         ## Do not diagnose replacements with known mismatching logical dimensions.
@@ -608,8 +608,7 @@ class BuildMapImporter:
                         face.append(objCrtrWall.vertIdx)
                         objCrtrWall.vertIdx += 1
                     if len(face) > 0:
-                        objCrtrWall.addFace(face, wPart.getPicNum(), wPart.getShadeColor(),
-                                            sidedness=wPart.getSidedness())
+                        objCrtrWall.addFace(face, wPart.getMaterialArgs(), wPart.getShadeColor())
                         review = self.correctLegacyNPOTMapping(wPart, faceUVs)
                         objCrtrWall.vertUVs.extend(faceUVs)
                         if review is not None:
@@ -640,9 +639,9 @@ class BuildMapImporter:
             self.shadeToVertexColors = shadeToVertexColors
             self.vertIdx = 0
         
-        def addFace(self, face, picnum=0, vertShadeColor=(1.0, 1.0, 1.0, 1.0), flipped=False, sidedness=Sidedness.EITHER):
+        def addFace(self, face, materialArgs, vertShadeColor=(1.0, 1.0, 1.0, 1.0), flipped=False):
             self.faces.append(face)
-            self.faceMaterialKeys.append((picnum, sidedness.forMaterial()))
+            self.faceMaterialKeys.append(materialArgs)
             self.faceShadeColors.append(vertShadeColor)
             self.faceIsFlipped.append(flipped)
         
@@ -653,8 +652,7 @@ class BuildMapImporter:
             points = [self.verts[idx] - origin for idx in face]
             area = sum(a.x * b.y - a.y * b.x for a, b in zip(points, points[1:] + points[:1]))
             flipped = area < 0 if level.isFloor() else area > 0
-            self.addFace(face, level.getPicNum(), level.getShadeColor(),
-                         flipped=flipped, sidedness=level.getSidedness())
+            self.addFace(face, level.getMaterialArgs(), level.getShadeColor(), flipped=flipped)
 
         def create(self, collection=None):
             if len(self.verts) <= 0:

@@ -20,6 +20,7 @@
 
 
 
+from array import array
 from dataclasses import dataclass
 import os
 import re
@@ -149,6 +150,7 @@ class PicnumEntry(FileInfo):
     tile_index: Optional[int] = None
     map_type:   Optional[MapType] = None
     image: Optional[bpy.types.Image] = None
+    has_transparency: Optional[bool] = None
     #maps: Dict[str, object] = field(default_factory=dict)  # TODO for future use with .DEF (albedo/normal/roughness/...)
     
     art_byte_offset: Optional[int] = None  ## Offset inside the .ART file
@@ -595,6 +597,29 @@ class TextureImporter:
         return None
     
     @staticmethod
+    def imageHasTransparency(img: bpy.types.Image) -> Optional[bool]:
+        ## Check the actual pixels, not just the presence of an alpha channel.
+        if img is None:
+            return None
+        try:
+            width, height = img.size
+            count = len(img.pixels)
+            if not width or not height or not count:
+                return None
+            channels = count // (width * height)
+            if count != width * height * channels:
+                return None
+            if channels in (1, 3):
+                return False
+            if channels not in (2, 4):
+                return None
+            pixels = array('f', [0.0]) * count
+            img.pixels.foreach_get(pixels)
+            return any(a < 1.0 for a in pixels[channels-1::channels])
+        except (RuntimeError, ValueError, TypeError):
+            return None
+
+    @staticmethod
     def tryLoadBlenderImage(imgFilePath: str, imageName: Optional[str] = None) -> Optional[bpy.types.Image]:
         if not imgFilePath:
             return None
@@ -678,6 +703,7 @@ class TextureImporter:
                 tile_index = picnum,
                 map_type = self.map_type,
                 image = img,
+                has_transparency = self.imageHasTransparency(img),
                 file_or_archive_path = imgFilePath,
                 path_is_image_file   = True,
                 file_or_entry_length = os.path.getsize(imgFilePath),
@@ -769,6 +795,7 @@ class TextureImporter:
                 tile_index = tile_index,
                 map_type = self.map_type,
                 image = img,
+                has_transparency = (self.transparent_index in pixels) if self.palette else self.imageHasTransparency(img),
                 file_or_archive_path = info.file_or_archive_path,
                 path_is_image_file   = False,
                 file_or_entry_length = info.file_or_entry_length,
@@ -844,6 +871,8 @@ class TextureImporter:
             "center_offset_x":      int(entry.center_offset_x),
             "center_offset_y":      int(entry.center_offset_y),
         }
+        if entry.has_transparency is not None:
+            props["has_transparency"] = entry.has_transparency
         if entry.art_width is not None:
             props["art_width"] = int(entry.art_width)
         if entry.art_height is not None:
@@ -912,6 +941,7 @@ class TextureImporter:
             tile_index           = tile_index,
             map_type             = map_type,
             image                = img,
+            has_transparency     = get_bool("has_transparency") if "has_transparency" in props else None,
             file_or_archive_path = get_str("file_or_archive_path", ""),
             file_or_entry_length = get_int("file_or_entry_length", 0),
             path_is_image_file   = get_bool("path_is_image_file", False),

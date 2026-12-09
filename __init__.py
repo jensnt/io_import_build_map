@@ -278,7 +278,7 @@ class ImportBuildMap(bpy.types.Operator, ImportHelper):
         default = False)
     reuseExistingMaterials : bpy.props.BoolProperty(
         name="Reuse Materials",
-        description = ("If enabled, compatible existing materials with the expected names will be reused. Materials requiring different sidedness or culling will be copied, not modified.\n"
+        description = ("If enabled, compatible existing materials with the expected names will be reused. Different rendering requirements may create material variants; existing materials are never modified.\n"
                        "If disabled, new materials will be created with a suffix"),
         default = True)
     shadeToVertexColors : bpy.props.BoolProperty(

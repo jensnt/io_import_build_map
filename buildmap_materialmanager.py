@@ -24,11 +24,11 @@ from dataclasses import replace
 import logging
 import os
 import re
-from typing import Optional, Tuple, Dict
+from typing import Optional, Dict
 
 import bpy
 
-from .buildmap_format import MapType, BuildMapBase, Sidedness
+from .buildmap_format import MapType, BuildMapBase, Sidedness, AlphaMode
 from .texture_importer import TextureImporter, PicnumEntry
 
 log = logging.getLogger(__name__)
@@ -47,7 +47,8 @@ class materialManager:
         self.userArtTextureFolder = None
         self.texFileMap: Dict[str, str] = {}
         self.userArtTexFileMap: Dict[str, str] = {}
-        self.materialDict: Dict[Tuple[int, Sidedness], bpy.types.Material] = {}
+        self.materialDict = {}
+        self.imageTransparency = {}
         self.materialSources = {}
         self.fallbackImages = {}
         self.existingMats = {}
@@ -112,9 +113,13 @@ class materialManager:
         
         return imgFilePath
     
-    def getMaterialVariantName(self, picnum, sidedness):
+    def getMaterialVariantName(self, picnum, sidedness, alphaMode, opacity):
         suffix = {Sidedness.EITHER: "", Sidedness.ONE_SIDED: "_OneSided",
                   Sidedness.TWO_SIDED: "_TwoSided"}[sidedness.forMaterial()]
+        if alphaMode is AlphaMode.OPAQUE:
+            suffix += "_Opaque"
+        if opacity != 1.0:
+            suffix += f"_Alpha{opacity:.3f}f"
         return self.getMaterialName(picnum) + suffix
 
     def getBackfaceCulling(self, sidedness):
@@ -146,6 +151,7 @@ class materialManager:
                 tile_index = picnum,
                 map_type = self.bmap.map_type,
                 image = img_legacy,
+                has_transparency = TextureImporter.imageHasTransparency(img_legacy),
                 file_or_archive_path = img_path_legacy,
                 path_is_image_file   = file_valid,
                 file_or_entry_length = file_size,
@@ -157,36 +163,64 @@ class materialManager:
             self.textureEntries[picnum] = picnum_entry
         return picnum_entry
 
-    def getMaterialSource(self, picnum, sidedness):
-        key = (picnum, sidedness.forMaterial())
-        if key not in self.materialSources:
-            name = self.getMaterialVariantName(*key)
-            baseName = self.getMaterialName(picnum)
-            legacyName = self.getMaterialNameLegacy(picnum)
-            existingMat = self.existingMats.get(name)
-            ## A previous import may have used a numeric suffix because the exact
-            ## name was occupied by a material with different settings.
-            if existingMat is not None and not self.canReuseMaterial(existingMat, *key):
-                for matName, mat in self.existingMats.items():
-                    if (matName.startswith(name + ".") and matName[len(name)+1:].isdigit()
-                            and mat.get("build_sidedness") == key[1].value
-                            and self.canReuseMaterial(mat, *key)):
-                        existingMat = mat
-                        break
-            if existingMat is None:
-                ## Preserve custom shaders from old imports when creating a variant.
-                existingMat = self.existingMats.get(baseName) or self.existingMats.get(legacyName)
-            entry = self.getTextureEntry(picnum)
-            self.materialSources[key] = (existingMat, self.getMaterialTextureEntry(picnum, existingMat, entry))
-        return self.materialSources[key]
+    def getMaterialKey(self, picnum, sidedness, alphaMode, opacity, entry):
+        ## Only distinguish opaque rendering when ignoring texture alpha matters
+        ## (or when the actual alpha content is unknown).
+        if entry.has_transparency is False:
+            alphaMode = AlphaMode.MASKED
+        return (picnum, sidedness.forMaterial(), alphaMode, opacity)
 
-    def canReuseMaterial(self, mat, picnum, sidedness):
-        name = self.getMaterialVariantName(picnum, sidedness)
-        namedVariant = mat.name == name or mat.name.startswith(name + ".")
-        if sidedness is Sidedness.EITHER:
-            namedVariant = namedVariant or mat.name == self.getMaterialNameLegacy(picnum)
+    @staticmethod
+    def matchesName(matName, name):
+        return matName == name or (matName.startswith(name + ".") and matName[len(name)+1:].isdigit())
+
+    def getMaterialSource(self, picnum, sidedness=Sidedness.EITHER, alphaMode=AlphaMode.MASKED, opacity=1.0):
+        request = (picnum, sidedness.forMaterial(), alphaMode, opacity)
+        if request not in self.materialSources:
+            entry = self.getTextureEntry(picnum)
+            key = self.getMaterialKey(*request, entry)
+            source = (None, entry, key)
+            baseName = self.getMaterialName(picnum)
+            names = (self.getMaterialVariantName(*request),
+                     self.getMaterialVariantName(picnum, request[1], AlphaMode.MASKED, opacity),
+                     baseName, self.getMaterialNameLegacy(picnum))
+            ## Prefer the requested material, then the base/legacy material,
+            ## then other variants of this tile. Include Blender's numeric suffixes.
+            candidates = {}
+            for name in dict.fromkeys(names):
+                if name in self.existingMats:
+                    candidates[name] = self.existingMats[name]
+                for matName, mat in self.existingMats.items():
+                    if self.matchesName(matName, name):
+                        candidates[matName] = mat
+            for matName, mat in self.existingMats.items():
+                if matName.startswith(baseName + "_"):
+                    candidates[matName] = mat
+            for mat in candidates.values():
+                candidateEntry = self.getMaterialTextureEntry(picnum, mat, entry)
+                candidateKey = self.getMaterialKey(*request, candidateEntry)
+                if self.canReuseMaterial(mat, *candidateKey):
+                    source = (mat, candidateEntry, candidateKey)
+                    break
+                if source[0] is None:
+                    source = (mat, candidateEntry, candidateKey)
+            self.materialSources[request] = source
+        return self.materialSources[request]
+
+    @staticmethod
+    def hasMaterialAlpha(mat, alphaMode, opacity):
+        ## Legacy materials used texture alpha at full opacity.
+        return (mat.get("build_alpha_mode", AlphaMode.MASKED.value) == alphaMode.value
+                and mat.get("build_opacity", 1.0) == opacity)
+
+    def canReuseMaterial(self, mat, picnum, sidedness, alphaMode, opacity):
+        name = self.getMaterialVariantName(picnum, sidedness, alphaMode, opacity)
+        namedVariant = self.matchesName(mat.name, name)
+        if sidedness is Sidedness.EITHER and alphaMode is AlphaMode.MASKED and opacity == 1.0:
+            namedVariant = namedVariant or self.matchesName(mat.name, self.getMaterialNameLegacy(picnum))
         return (namedVariant and mat.use_backface_culling == self.getBackfaceCulling(sidedness)
-                and mat.get("build_sidedness", sidedness.value) == sidedness.value)
+                and mat.get("build_sidedness", sidedness.value) == sidedness.value
+                and self.hasMaterialAlpha(mat, alphaMode, opacity))
 
     def getMaterialTextureEntry(self, picnum, existingMat, picnum_entry):
         regexDefault = re.compile(TextureImporter.getTextureFileNamePattern(picnum), re.IGNORECASE)
@@ -202,10 +236,11 @@ class materialManager:
                 img = getattr(node, "image", None)
                 if (node.type == 'TEX_IMAGE') and (img is not None):
                     recovered_picnum_entry = TextureImporter.get_picnum_entry_from_image(img)
-                    if recovered_picnum_entry is not None:
+                    if recovered_picnum_entry is not None and recovered_picnum_entry.tile_index == picnum:
                         existing_img = img
                         log.debug(f"Image Node with image name {img.name} found in existing material {existingMat.name} by picnum_entry. (picnum:{recovered_picnum_entry.tile_index} center_offset_x:{recovered_picnum_entry.center_offset_x} center_offset_y:{recovered_picnum_entry.center_offset_y} path_with_entry:{recovered_picnum_entry.path_with_entry})")
                         break
+                    recovered_picnum_entry = None
             
             if recovered_picnum_entry is None:
                 ## Get a list of possible names to check
@@ -235,7 +270,7 @@ class materialManager:
             if existing_img is not None:
                 if recovered_picnum_entry is None:
                     recovered_picnum_entry = TextureImporter.get_picnum_entry_from_image(existing_img)
-                if recovered_picnum_entry is not None:
+                if recovered_picnum_entry is not None and recovered_picnum_entry.tile_index == picnum:
                     reused_picnum_entry = recovered_picnum_entry
                 else:
                     reused_picnum_entry = replace(picnum_entry, image=existing_img)
@@ -244,24 +279,94 @@ class materialManager:
                     if existing_img_path is not None:
                         reused_picnum_entry.file_or_archive_path = existing_img_path
                         reused_picnum_entry.path_is_image_file   = True
+                ## A reused image may have been edited since its metadata was written.
+                if existing_img not in self.imageTransparency:
+                    self.imageTransparency[existing_img] = TextureImporter.imageHasTransparency(existing_img)
+                reused_picnum_entry.has_transparency = self.imageTransparency[existing_img]
             else:
                 log.debug(f"Found existing material \"{existingMat.name}\" but no matching image node! file_or_archive_path: {picnum_entry.file_or_archive_path}")
             
             return reused_picnum_entry
         return picnum_entry
 
-    def __createMaterial(self, picnum, sidedness):
-        matName = self.getMaterialVariantName(picnum, sidedness)
-        existingMat, picnum_entry = self.getMaterialSource(picnum, sidedness)
+    @staticmethod
+    def setMaterialAlpha(mat, nodePbr, nodeImg, alphaMode, opacity):
+        ## One common alpha pipeline for all geometry types. Do not change image RGB.
+        tree = mat.node_tree
+        alpha = nodePbr.inputs["Alpha"]
+        for link in list(alpha.links):
+            node = link.from_node
+            tree.links.remove(link)
+            if (node.type == 'MATH' and node.operation == 'MULTIPLY'
+                    and node.name == "Build Opacity" and not node.outputs[0].is_linked):
+                tree.nodes.remove(node)
+        alpha.default_value = opacity
+        if alphaMode is AlphaMode.MASKED:
+            source = nodeImg.outputs["Alpha"]
+            if opacity != 1.0:
+                multiply = tree.nodes.new(type='ShaderNodeMath')
+                multiply.name = "Build Opacity"
+                multiply.label = "Opacity"
+                multiply.operation = 'MULTIPLY'
+                multiply.location = (nodePbr.location.x - 200, nodePbr.location.y - 180)
+                multiply.inputs[1].default_value = opacity
+                tree.links.new(source, multiply.inputs[0])
+                source = multiply.outputs[0]
+            tree.links.new(source, alpha)
+        ## Dithered transparency supports overlapping surfaces in Eevee without
+        ## relying on per-object transparent sorting (Blender 4.2+).
+        mat.surface_render_method = 'DITHERED'
+
+    @staticmethod
+    def getAlphaNodes(mat, image):
+        ## Only adapt recognizable surface/alpha graphs on copies of existing
+        ## materials; an arbitrary custom shader cannot safely be made opaque.
+        outputs = [node for node in mat.node_tree.nodes
+                   if node.type == 'OUTPUT_MATERIAL' and node.is_active_output]
+        if len(outputs) != 1:
+            return None
+        links = outputs[0].inputs["Surface"].links
+        if len(links) != 1 or links[0].from_node.type != 'BSDF_PRINCIPLED':
+            return None
+        pbr = links[0].from_node
+        images = [node for node in mat.node_tree.nodes if node.type == 'TEX_IMAGE' and node.image == image]
+        if len(images) != 1:
+            return None
+        img = images[0]
+        alphaLinks = pbr.inputs["Alpha"].links
+        if alphaLinks:
+            link = alphaLinks[0]
+            if link.from_node.name == "Build Opacity" and link.from_node.type == 'MATH' and link.from_node.operation == 'MULTIPLY':
+                links = link.from_node.inputs[0].links
+                if len(links) != 1:
+                    return None
+                link = links[0]
+            if link.from_node != img or link.from_socket != img.outputs["Alpha"]:
+                return None
+        return pbr, img
+
+    def setMaterialProperties(self, mat, sidedness, alphaMode, opacity):
+        mat.use_backface_culling = self.getBackfaceCulling(sidedness)
+        mat["build_sidedness"] = sidedness.value
+        mat["build_alpha_mode"] = alphaMode.value
+        mat["build_opacity"] = opacity
+
+    def __createMaterial(self, key, existingMat, picnum_entry):
+        picnum, sidedness, alphaMode, opacity = key
+        matName = self.getMaterialVariantName(*key)
         if existingMat is not None:
-            if self.canReuseMaterial(existingMat, picnum, sidedness):
+            if self.canReuseMaterial(existingMat, *key):
                 return existingMat
-            ## Do not change a user's existing material, even if its name matches.
-            newMat = existingMat.copy()
-            newMat.name = matName
-            newMat.use_backface_culling = self.getBackfaceCulling(sidedness)
-            newMat["build_sidedness"] = sidedness.value
-            return newMat
+            ## Keep user shaders when possible, and never modify the original.
+            sameAlpha = self.hasMaterialAlpha(existingMat, alphaMode, opacity)
+            if sameAlpha or self.getAlphaNodes(existingMat, picnum_entry.image) is not None:
+                newMat = existingMat.copy()
+                newMat.name = matName
+                if not sameAlpha:
+                    self.setMaterialAlpha(newMat, *self.getAlphaNodes(newMat, picnum_entry.image), alphaMode, opacity)
+                self.setMaterialProperties(newMat, sidedness, alphaMode, opacity)
+                return newMat
+            log.warning(f"Material '{existingMat.name}' has a custom alpha/surface graph; creating '{matName}' with the standard shader instead of changing it.")
 
         ## Share the placeholder image across all variants of a missing tile.
         if picnum_entry.image is None:
@@ -275,13 +380,10 @@ class materialManager:
         ## Create new material
         newMat = bpy.data.materials.new(name=matName)
         newMat.use_nodes = True
-        newMat.blend_method = 'CLIP'
-        newMat.use_backface_culling = self.getBackfaceCulling(sidedness)
-        newMat["build_sidedness"] = sidedness.value
+        self.setMaterialProperties(newMat, sidedness, alphaMode, opacity)
         
         ## Remove all nodes in the materials node tree
-        for node in newMat.node_tree.nodes:
-            newMat.node_tree.nodes.remove(node)
+        newMat.node_tree.nodes.clear()
 
         ## Create and connect basic nodes
         nodePbr = newMat.node_tree.nodes.new(type='ShaderNodeBsdfPrincipled')
@@ -295,7 +397,7 @@ class materialManager:
         nodeImg.location = (-400, 325)
         nodeImg.interpolation = 'Closest' if self.sampleClosestTexel else 'Smart'
         newMat.node_tree.links.new(nodeImg.outputs["Color"], nodePbr.inputs["Base Color"])
-        newMat.node_tree.links.new(nodeImg.outputs["Alpha"], nodePbr.inputs["Alpha"])
+        self.setMaterialAlpha(newMat, nodePbr, nodeImg, alphaMode, opacity)
         
         ## Adding Color Attribute node for shade values
         if self.shadeToVertexColors:
@@ -371,18 +473,21 @@ class materialManager:
         
         return newMat
 
-    def getMaterial(self, picnum: int, sidedness=Sidedness.EITHER) -> bpy.types.Material:
-        key = (picnum, sidedness.forMaterial())
-        if key not in self.materialDict:
-            self.materialDict[key] = self.__createMaterial(*key)
-        return self.materialDict[key]
+    def getMaterial(self, picnum, sidedness=Sidedness.EITHER, alphaMode=AlphaMode.MASKED, opacity=1.0):
+        existingMat, entry, key = self.getMaterialSource(picnum, sidedness, alphaMode, opacity)
+        ## Different reused images may have different dimensions/content even
+        ## for the same tile. Do not merge those materials.
+        cacheKey = (*key, entry.image)
+        if cacheKey not in self.materialDict:
+            self.materialDict[cacheKey] = self.__createMaterial(key, existingMat, entry)
+        return self.materialDict[cacheKey]
 
-    def getPicnumEntry(self, picnum: int, sidedness=Sidedness.EITHER) -> Optional[PicnumEntry]:
-        return self.getMaterialSource(picnum, sidedness)[1]
+    def getPicnumEntry(self, *materialArgs) -> Optional[PicnumEntry]:
+        return self.getMaterialSource(*materialArgs)[1]
 
-    def hasTexture(self, picnum: int, sidedness=Sidedness.EITHER) -> bool:
-        return self.getPicnumEntry(picnum, sidedness).image is not None
+    def hasTexture(self, *materialArgs) -> bool:
+        return self.getPicnumEntry(*materialArgs).image is not None
 
-    def getDimensions(self, picnum, sidedness=Sidedness.EITHER):
-        entry = self.getPicnumEntry(picnum, sidedness)
+    def getDimensions(self, *materialArgs):
+        entry = self.getPicnumEntry(*materialArgs)
         return entry.image.size if entry.image is not None else TextureImporter.DEFAULT_TILE_DIM
