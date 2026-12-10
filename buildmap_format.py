@@ -309,107 +309,101 @@ class BuildWall:
                 (b.overpicnum, b.shade, b.pal, b.xrepeat, b.yrepeat, b.xpanning, b.ypanning))
 
     def getWallParts(self):
-        if len(self.wallParts) > 0:
+        if self.wallParts:
             return self.wallParts
+
+        wallType = self.bmap.WallType
+        neighborSector = self.getNeighborSector()
+        if neighborSector is None:
+            self.wallParts.append(self.WallPart(self, wallType.WHITE, neighborSector))
         else:
-            neighborSector = self.getNeighborSector()
-            ## Create a first Wall Part.
-            ## In case there is no neighbor Sector, this will remain the only one and it will be a "white" wall.
-            self.wallParts.append(self.WallPart(self, neighborSector, isRedTopWall=False))
-            if neighborSector is not None:
-                ## In case a neighbor sector exists we must create a second wall part.
-                ## A Wall that connects to another Sector is a "red" wall that has a bottom and a top part.
-                self.wallParts.append(self.WallPart(self, neighborSector, isRedTopWall=True))
-            ## Without a neighbor, a one-way flag does not change a white wall.
-            if self.length != 0 and (self.hasMasking() or (self.hasOneWay() and neighborSector is not None)):
-                neighbor = self.getPortalNeighbor()
-                if neighbor is None:
-                    log.warning(f"Wall {self.indexInMap} in sector {self.sector.sectorIndex}: portal surface without a valid reciprocal portal; skipped.")
-                elif self.hasOneWay():
-                    self.wallParts.append(self.WallPart(self, neighborSector, isRedTopWall=False,
-                                                       portalType=self.bmap.WallType.ONEWAY))
-                else:
-                    twoSided = self.hasMatchingMask(neighbor)
-                    if not twoSided or self.indexInMap < neighbor.indexInMap:
-                        self.wallParts.append(self.WallPart(self, neighborSector, isRedTopWall=False,
-                                                           portalType=self.bmap.WallType.MASKED, twoSided=twoSided))
-            return self.wallParts
+            for partType in (wallType.REDBOT, wallType.REDTOP):
+                self.wallParts.append(self.WallPart(self, partType, neighborSector))
+
+        ## Without a neighbor, a one-way flag does not change a white wall.
+        if self.length != 0 and (self.hasMasking() or (self.hasOneWay() and neighborSector is not None)):
+            self.addPortalPart(neighborSector)
+        return self.wallParts
+
+    def addPortalPart(self, neighborSector):
+        neighbor = self.getPortalNeighbor()
+        if neighbor is None:
+            log.warning(f"Wall {self.indexInMap} in sector {self.sector.sectorIndex}: portal surface without a valid reciprocal portal; skipped.")
+        elif self.hasOneWay():
+            self.wallParts.append(self.WallPart(self, self.bmap.WallType.ONEWAY, neighborSector))
+        else:
+            twoSided = self.hasMatchingMask(neighbor)
+            if not twoSided or self.indexInMap < neighbor.indexInMap:
+                self.wallParts.append(self.WallPart(self, self.bmap.WallType.MASKED, neighborSector, twoSided=twoSided))
 
     class WallPart:
-        def __init__(self, parentWall, neighborSector, isRedTopWall, portalType=None, twoSided=False):
-            self.wall         = parentWall
-            self.bmap         = self.wall.bmap
-            self.vertices     = []
-            self.wallType     = None
-            self.sectBotLevel = None
-            self.sectTopLevel = None
-            self.alignTexZ    = 0
+        def __init__(self, parentWall, wallType, neighborSector, twoSided=False):
+            self.wall = parentWall
+            self.bmap = parentWall.bmap
+            self.wallType = wallType
             self.neighborSector = neighborSector
-            self.zBottom      = None
-            self.twoSided     = twoSided
-            self.oneWayExtension = False
+            self.twoSided = twoSided
+            self.renderType = self.getRenderType()
+            self.vertices = self.calculateVertices()
 
-            if portalType is not None:
-                self.wallType = portalType
-                own = self.wall.sector
-                self.zBottom = own.getFloor().zScal
-                if self.wallType == self.bmap.WallType.ONEWAY:
-                    ## One-way walls use a ceiling anchor even when bottom alignment is set.
-                    self.alignTexZ = self.getCeilingAlignment()
-                elif self.wall.getTexAlignFlag():
-                    self.alignTexZ = min(own.getFloor().zScal, neighborSector.getFloor().zScal)
-                else:
-                    self.alignTexZ = max(own.getCeiling().zScal, neighborSector.getCeiling().zScal)
-                self.vertices = self.getPlaneClippedVertices(own.level + neighborSector.level)
-                return
+        def getBoundaryLevels(self):
+            ## Geometric bottom/top, independent of how the part is rendered.
+            own, neighbor = self.wall.sector, self.neighborSector
+            wallType = self.bmap.WallType
+            if self.wallType == wallType.REDBOT:
+                return own.getFloor(), neighbor.getFloor()
+            if self.wallType == wallType.REDTOP:
+                return neighbor.getCeiling(), own.getCeiling()
+            return own.getFloor(), own.getCeiling()
 
-            if not isRedTopWall:
-                self.sectBotLevel = self.wall.sector.getFloor()
-                if self.neighborSector is None:
-                    ## Case 1 (simple white wall)
-                    self.wallType      = self.bmap.WallType.WHITE
-                    self.sectTopLevel  = self.wall.sector.getCeiling()
-                    if self.wall.getTexAlignFlag():
-                        self.alignTexZ = self.wall.sector.getFloor().zScal     ## Flags = 4: Aligned to floor of own sector
-                    else:
-                        self.alignTexZ = self.wall.sector.getCeiling().zScal   ## Flags = 0: Aligned to ceiling of own sector
-                else:
-                    ## Case 2 (bottom portion of red wall)
-                    self.wallType      = self.bmap.WallType.REDBOT
-                    self.sectTopLevel  = self.neighborSector.getFloor()
-                    if self.getTextureSourceWall().getTexAlignFlag():
-                        self.alignTexZ = self.wall.sector.getCeiling().zScal   ## Flags = 4: Aligned to ceiling of own sector
-                    else:
-                        self.alignTexZ = self.neighborSector.getFloor().zScal  ## Flags = 0: Aligned to floor of neighbor sector (upper edge of lower wall portion)
-            else:
-                ## Case 3 (top portion of red wall)
-                self.wallType      = self.bmap.WallType.REDTOP
-                self.sectBotLevel  = self.neighborSector.getCeiling()
-                self.sectTopLevel  = self.wall.sector.getCeiling()
-                self.alignTexZ = self.getCeilingAlignment()
-            
-            ## Keep the top/bottom parts separately editable even where BUILD renders
+        def isParallaxBoundary(self):
+            if self.wallType not in (self.bmap.WallType.REDBOT, self.bmap.WallType.REDTOP):
+                return False
+            return all(level.isParallaxing() for level in self.getBoundaryLevels())
+
+        def getRenderType(self):
+            ## Keep top/bottom parts separately editable even where BUILD renders
             ## the one-way surface instead of the parallax boundary.
-            if self.isSky() and self.wall.hasOneWay() and self.wall.getPortalNeighbor() is not None:
-                self.oneWayExtension = True
-                own = self.wall.sector
-                self.alignTexZ = self.getCeilingAlignment()
-                self.zBottom = own.getFloor().zScal
-                boundary = self.sectBotLevel if isRedTopWall else self.sectTopLevel
-                self.vertices = self.getPlaneClippedVertices(own.level + [boundary], reverseLevel=boundary)
-                return
+            if self.isParallaxBoundary() and self.wall.hasOneWay() and self.wall.getPortalNeighbor() is not None:
+                return self.bmap.WallType.ONEWAY
+            return self.wallType
 
-            self.zBottom = self.sectBotLevel.zScal
-            point2Wall = self.wall.getPoint2Wall()
-            if point2Wall is not None:
-                self.vertices.append(Vector(( self.wall.xScal,  self.wall.yScal,  self.sectBotLevel.getHeightAtPos(self.wall.xScal,  self.wall.yScal)  )))
-                self.vertices.append(Vector(( point2Wall.xScal, point2Wall.yScal, self.sectBotLevel.getHeightAtPos(point2Wall.xScal, point2Wall.yScal) )))
-                self.vertices.append(Vector(( point2Wall.xScal, point2Wall.yScal, self.sectTopLevel.getHeightAtPos(point2Wall.xScal, point2Wall.yScal) )))
-                self.vertices.append(Vector(( self.wall.xScal,  self.wall.yScal,  self.sectTopLevel.getHeightAtPos(self.wall.xScal,  self.wall.yScal)  )))
-        
-        def getCeilingAlignment(self):
-            anchor = self.wall.sector if self.wall.getTexAlignFlag() else self.neighborSector
-            return anchor.getCeiling().zScal
+        def getAlignmentLevel(self):
+            ## UV anchors refer to base heights, not the height at a sloped vertex.
+            own, neighbor = self.wall.sector, self.neighborSector
+            wallType = self.bmap.WallType
+            aligned = self.getTextureSourceWall().getTexAlignFlag()
+            if self.renderType == wallType.WHITE:
+                return own.getFloor() if aligned else own.getCeiling()
+            if self.renderType == wallType.REDBOT:
+                return own.getCeiling() if aligned else neighbor.getFloor()
+            if self.renderType == wallType.MASKED:
+                if aligned:
+                    return min(own.getFloor(), neighbor.getFloor(), key=lambda level: level.zScal)
+                return max(own.getCeiling(), neighbor.getCeiling(), key=lambda level: level.zScal)
+            return (own if aligned else neighbor).getCeiling()
+
+        @property
+        def zBottom(self):
+            if self.usesPortalRendering():
+                return self.wall.sector.getFloor().zScal
+            return self.getBoundaryLevels()[0].zScal
+
+        def calculateVertices(self):
+            own = self.wall.sector
+            if self.wallType in (self.bmap.WallType.MASKED, self.bmap.WallType.ONEWAY):
+                return self.getPlaneClippedVertices(own.level + self.neighborSector.level)
+
+            bottom, top = self.getBoundaryLevels()
+            if self.isOneWaySurface():
+                boundary = bottom if self.wallType == self.bmap.WallType.REDTOP else top
+                return self.getPlaneClippedVertices(own.level + [boundary], reverseLevel=boundary)
+
+            start, end = self.wall, self.wall.getPoint2Wall()
+            if end is None:
+                return []
+            return [Vector((wall.xScal, wall.yScal, level.getHeightAtPos(wall.xScal, wall.yScal)))
+                    for wall, level in ((start, bottom), (end, bottom), (end, top), (start, top))]
 
         def getPlaneClippedVertices(self, levels, reverseLevel=None):
             ## Work in (t, z), with t along the directed wall and BUILD Z down.
@@ -455,7 +449,7 @@ class BuildWall:
             return vertices if area > 0 else []
 
         def getClippedVertices(self):
-            if self.isPortalSurface() or self.oneWayExtension:
+            if self.usesPortalRendering():
                 return self.vertices
             cverts = []
             if self.wall.length == 0 or len(self.vertices) != 4:
@@ -486,41 +480,34 @@ class BuildWall:
             return cverts
         
         def isSky(self):
-            if self.oneWayExtension:
-                return False
-            if self.wallType == self.bmap.WallType.REDBOT:
-                return self.wall.sector.getFloor().isParallaxing() and self.neighborSector.getFloor().isParallaxing()
-            elif self.wallType == self.bmap.WallType.REDTOP:
-                return self.wall.sector.getCeiling().isParallaxing() and self.neighborSector.getCeiling().isParallaxing()
-            else:
-                return False
-        
+            return self.renderType == self.wallType and self.isParallaxBoundary()
+
         def getTextureSourceWall(self):
-            if not self.oneWayExtension and self.wallType == self.bmap.WallType.REDBOT and self.wall.getTexBottomSwap():
+            if self.renderType == self.bmap.WallType.REDBOT and self.wall.getTexBottomSwap():
                 neighborWall = self.wall.getNeighborWall()
                 if neighborWall is not None:
                     return neighborWall
             return self.wall
 
-        def isPortalSurface(self):
-            return self.wallType in (self.bmap.WallType.MASKED, self.bmap.WallType.ONEWAY)
+        def usesPortalRendering(self):
+            return self.renderType in (self.bmap.WallType.MASKED, self.bmap.WallType.ONEWAY)
 
         def isOneWaySurface(self):
-            return self.wallType == self.bmap.WallType.ONEWAY or self.oneWayExtension
+            return self.renderType == self.bmap.WallType.ONEWAY
 
         def getSidedness(self):
-            if self.isPortalSurface() or self.oneWayExtension:
+            if self.usesPortalRendering():
                 return Sidedness.TWO_SIDED if self.twoSided else Sidedness.ONE_SIDED
             return Sidedness.EITHER
 
         def getMaterialArgs(self):
-            masked = self.wallType == self.bmap.WallType.MASKED
+            masked = self.renderType == self.bmap.WallType.MASKED
             return (self.getPicNum(), self.getSidedness(),
                     AlphaMode.MASKED if masked else AlphaMode.OPAQUE,
                     opacityFromFlags(self.wall.data.cstat, 128) if masked else 1.0)
 
         def getPicNum(self):
-            if self.isPortalSurface() or self.oneWayExtension:
+            if self.usesPortalRendering():
                 return max(0, self.wall.data.overpicnum)
             return self.getTextureSourceWall().data.picnum
         
@@ -528,16 +515,10 @@ class BuildWall:
             return self.bmap.calculateShadeColor(self.getTextureSourceWall().data.shade)
         
         def getName(self, useIndexInMap=False, prefix=""):
-            if self.wallType == self.bmap.WallType.REDBOT:
-                return self.wall.getName(useIndexInMap, prefix)+"_Bot"
-            elif self.wallType == self.bmap.WallType.REDTOP:
-                return self.wall.getName(useIndexInMap, prefix)+"_Top"
-            elif self.wallType == self.bmap.WallType.MASKED:
-                return self.wall.getName(useIndexInMap, prefix)+"_Masked"
-            elif self.wallType == self.bmap.WallType.ONEWAY:
-                return self.wall.getName(useIndexInMap, prefix)+"_OneWay"
-            else:
-                return self.wall.getName(useIndexInMap, prefix)
+            wallType = self.bmap.WallType
+            suffix = {wallType.WHITE: "", wallType.REDBOT: "_Bot", wallType.REDTOP: "_Top",
+                      wallType.MASKED: "_Masked", wallType.ONEWAY: "_OneWay"}[self.wallType]
+            return self.wall.getName(useIndexInMap, prefix) + suffix
 
 class BuildSprite:
     def __init__(self):

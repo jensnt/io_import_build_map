@@ -421,7 +421,7 @@ class BuildMapImporter:
     def calculateWallUVCoords(self, wPart, vertex):
         wall = wPart.wall
         texWall = wPart.getTextureSourceWall()
-        alignTexZ = wPart.alignTexZ * -1
+        alignTexZ = wPart.getAlignmentLevel().zScal * -1
         picDimX, picDimY = self.matManager.getDimensions(*wPart.getMaterialArgs())
         
         # if the 90°-rotation flag is set, swap texture width and height
