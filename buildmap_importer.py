@@ -519,7 +519,7 @@ class BuildMapImporter:
             phaseUVs = uvs + [self.calculateWallUVCoords(part, vert)
                               for part in wPart.wall.getWallParts()
                               if part is not wPart and part.isOneWaySurface()
-                              for vert in part.getClippedVertices()]
+                              for vert in part.vertices]
         ## BUILD samples downwards, Blender UVs upwards. Undo the final UV rotation.
         ys = [-uv[0 if rotated else 1] * effectiveHeight for uv in phaseUVs]
         ## Ignore rounding noise at texel boundaries, not ordinary subpixel ranges.
@@ -610,7 +610,7 @@ class BuildMapImporter:
                         objCrtrWall = self.meshObjectCreator(self.matManager, name=wPart.getName(prefix=self.objectPrefix), shadeToVertexColors=shadeToVertexColors)
                     face = list()
                     faceUVs = list()
-                    for vert in wPart.getClippedVertices():
+                    for vert in wPart.vertices:
                         objCrtrWall.verts.append(Vector((vert.x, vert.y*-1, vert.z*-1)))
                         faceUVs.append(self.calculateWallUVCoords(wPart, vert))
                         face.append(objCrtrWall.vertIdx)

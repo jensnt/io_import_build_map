@@ -391,32 +391,30 @@ class BuildWall:
 
         def calculateVertices(self):
             own = self.wall.sector
-            if self.wallType in (self.bmap.WallType.MASKED, self.bmap.WallType.ONEWAY):
+            wallType = self.bmap.WallType
+            ## Every part is bounded by the owning sector. Red wall parts lie
+            ## outside one neighbor plane; portal surfaces lie inside both.
+            if self.wallType in (wallType.MASKED, wallType.ONEWAY):
                 return self.getPlaneClippedVertices(own.level + self.neighborSector.level)
-
+            if self.wallType == wallType.WHITE:
+                return self.getPlaneClippedVertices(own.level)
             bottom, top = self.getBoundaryLevels()
-            if self.isOneWaySurface():
-                boundary = bottom if self.wallType == self.bmap.WallType.REDTOP else top
-                return self.getPlaneClippedVertices(own.level + [boundary], reverseLevel=boundary)
-
-            start, end = self.wall, self.wall.getPoint2Wall()
-            if end is None:
-                return []
-            return [Vector((wall.xScal, wall.yScal, level.getHeightAtPos(wall.xScal, wall.yScal)))
-                    for wall, level in ((start, bottom), (end, bottom), (end, top), (start, top))]
+            boundary = bottom if self.wallType == wallType.REDTOP else top
+            return self.getPlaneClippedVertices(own.level, reverseLevel=boundary)
 
         def getPlaneClippedVertices(self, levels, reverseLevel=None):
             ## Work in (t, z), with t along the directed wall and BUILD Z down.
             ## Clip against linear height functions; reverse the neighbor boundary
-            ## for a one-way extension outside the common portal opening.
+            ## for top/bottom parts outside the common portal opening.
             start, end = self.wall, self.wall.getPoint2Wall()
             if end is None or self.wall.length == 0:
                 return []
             bounds = []
-            for level in levels:
-                sign = 1 if level.isCeiling() else -1
-                if level is reverseLevel:
-                    sign = -sign
+            planes = [(level, 1) for level in levels]
+            if reverseLevel is not None:
+                planes.append((reverseLevel, -1))
+            for level, direction in planes:
+                sign = direction if level.isCeiling() else -direction
                 bounds.append((level.getHeightAtPos(start.xScal, start.yScal),
                                level.getHeightAtPos(end.xScal, end.yScal), sign))
             top = min(min(a, b) for a, b, _ in bounds)
@@ -448,37 +446,6 @@ class BuildWall:
                        for i in range(1, len(vertices) - 1))
             return vertices if area > 0 else []
 
-        def getClippedVertices(self):
-            if self.usesPortalRendering():
-                return self.vertices
-            cverts = []
-            if self.wall.length == 0 or len(self.vertices) != 4:
-                return cverts
-            a, b, c, d = self.vertices
-            wallHeight     = d.z*-1 - a.z*-1  ## z height on this wall (sectTop - sectBot)
-            nextWallHeight = c.z*-1 - b.z*-1  ## z height on next wall (sectTop - sectBot)
-            diffHeight = (wallHeight - nextWallHeight)
-            if diffHeight != 0:
-                ratio = wallHeight / diffHeight
-                clippedVert = Vector(( ((b.x-a.x)*ratio + a.x),   
-                                       ((b.y-a.y)*ratio + a.y),
-                                       ((b.z-a.z)*ratio + a.z) ))
-            if wallHeight > 0:
-                cverts.append(a)
-                if nextWallHeight > 0:
-                    cverts.append(b)
-                    cverts.append(c)
-                else:
-                    cverts.append(clippedVert)
-                cverts.append(d)
-            else:
-                if nextWallHeight > 0:
-                    cverts.append(clippedVert)
-                    cverts.append(b)
-                    cverts.append(c)
-                #else: ## skip for walls with no surface.
-            return cverts
-        
         def isSky(self):
             return self.renderType == self.wallType and self.isParallaxBoundary()
 
