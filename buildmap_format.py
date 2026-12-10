@@ -347,6 +347,7 @@ class BuildWall:
             self.neighborSector = neighborSector
             self.zBottom      = None
             self.twoSided     = twoSided
+            self.oneWayExtension = False
 
             if portalType is not None:
                 self.wallType = portalType
@@ -354,13 +355,12 @@ class BuildWall:
                 self.zBottom = own.getFloor().zScal
                 if self.wallType == self.bmap.WallType.ONEWAY:
                     ## One-way walls use a ceiling anchor even when bottom alignment is set.
-                    anchor = own if self.wall.getTexAlignFlag() else neighborSector
-                    self.alignTexZ = anchor.getCeiling().zScal
+                    self.alignTexZ = self.getCeilingAlignment()
                 elif self.wall.getTexAlignFlag():
                     self.alignTexZ = min(own.getFloor().zScal, neighborSector.getFloor().zScal)
                 else:
                     self.alignTexZ = max(own.getCeiling().zScal, neighborSector.getCeiling().zScal)
-                self.vertices = self.getPortalVertices()
+                self.vertices = self.getPlaneClippedVertices(own.level + neighborSector.level)
                 return
 
             if not isRedTopWall:
@@ -386,11 +386,19 @@ class BuildWall:
                 self.wallType      = self.bmap.WallType.REDTOP
                 self.sectBotLevel  = self.neighborSector.getCeiling()
                 self.sectTopLevel  = self.wall.sector.getCeiling()
-                if self.wall.getTexAlignFlag():
-                    self.alignTexZ = self.wall.sector.getCeiling().zScal       ## Flags = 4: Aligned to ceiling of own sector
-                else:
-                    self.alignTexZ = self.neighborSector.getCeiling().zScal    ## Flags = 0: Aligned to ceiling of neighbor sector (lower edge of upper wall portion)
+                self.alignTexZ = self.getCeilingAlignment()
             
+            ## Keep the top/bottom parts separately editable even where BUILD renders
+            ## the one-way surface instead of the parallax boundary.
+            if self.isSky() and self.wall.hasOneWay() and self.wall.getPortalNeighbor() is not None:
+                self.oneWayExtension = True
+                own = self.wall.sector
+                self.alignTexZ = self.getCeilingAlignment()
+                self.zBottom = own.getFloor().zScal
+                boundary = self.sectBotLevel if isRedTopWall else self.sectTopLevel
+                self.vertices = self.getPlaneClippedVertices(own.level + [boundary], reverseLevel=boundary)
+                return
+
             self.zBottom = self.sectBotLevel.zScal
             point2Wall = self.wall.getPoint2Wall()
             if point2Wall is not None:
@@ -399,19 +407,24 @@ class BuildWall:
                 self.vertices.append(Vector(( point2Wall.xScal, point2Wall.yScal, self.sectTopLevel.getHeightAtPos(point2Wall.xScal, point2Wall.yScal) )))
                 self.vertices.append(Vector(( self.wall.xScal,  self.wall.yScal,  self.sectTopLevel.getHeightAtPos(self.wall.xScal,  self.wall.yScal)  )))
         
-        def getPortalVertices(self):
+        def getCeilingAlignment(self):
+            anchor = self.wall.sector if self.wall.getTexAlignFlag() else self.neighborSector
+            return anchor.getCeiling().zScal
+
+        def getPlaneClippedVertices(self, levels, reverseLevel=None):
             ## Work in (t, z), with t along the directed wall and BUILD Z down.
-            ## Clip a bounding rectangle against both ceilings and both floors.
-            ## All four height functions are linear along a wall, even for slopes.
+            ## Clip against linear height functions; reverse the neighbor boundary
+            ## for a one-way extension outside the common portal opening.
             start, end = self.wall, self.wall.getPoint2Wall()
             if end is None or self.wall.length == 0:
                 return []
             bounds = []
-            for sector in (start.sector, self.neighborSector):
-                for level in (sector.getFloor(), sector.getCeiling()):
-                    bounds.append((level.getHeightAtPos(start.xScal, start.yScal),
-                                   level.getHeightAtPos(end.xScal, end.yScal),
-                                   1 if level.isCeiling() else -1))
+            for level in levels:
+                sign = 1 if level.isCeiling() else -1
+                if level is reverseLevel:
+                    sign = -sign
+                bounds.append((level.getHeightAtPos(start.xScal, start.yScal),
+                               level.getHeightAtPos(end.xScal, end.yScal), sign))
             top = min(min(a, b) for a, b, _ in bounds)
             bottom = max(max(a, b) for a, b, _ in bounds)
             polygon = [(0.0, bottom), (1.0, bottom), (1.0, top), (0.0, top)]
@@ -442,7 +455,7 @@ class BuildWall:
             return vertices if area > 0 else []
 
         def getClippedVertices(self):
-            if self.isPortalSurface():
+            if self.isPortalSurface() or self.oneWayExtension:
                 return self.vertices
             cverts = []
             if self.wall.length == 0 or len(self.vertices) != 4:
@@ -473,6 +486,8 @@ class BuildWall:
             return cverts
         
         def isSky(self):
+            if self.oneWayExtension:
+                return False
             if self.wallType == self.bmap.WallType.REDBOT:
                 return self.wall.sector.getFloor().isParallaxing() and self.neighborSector.getFloor().isParallaxing()
             elif self.wallType == self.bmap.WallType.REDTOP:
@@ -481,7 +496,7 @@ class BuildWall:
                 return False
         
         def getTextureSourceWall(self):
-            if (self.wallType == self.bmap.WallType.REDBOT) and self.wall.getTexBottomSwap():
+            if not self.oneWayExtension and self.wallType == self.bmap.WallType.REDBOT and self.wall.getTexBottomSwap():
                 neighborWall = self.wall.getNeighborWall()
                 if neighborWall is not None:
                     return neighborWall
@@ -490,8 +505,11 @@ class BuildWall:
         def isPortalSurface(self):
             return self.wallType in (self.bmap.WallType.MASKED, self.bmap.WallType.ONEWAY)
 
+        def isOneWaySurface(self):
+            return self.wallType == self.bmap.WallType.ONEWAY or self.oneWayExtension
+
         def getSidedness(self):
-            if self.isPortalSurface():
+            if self.isPortalSurface() or self.oneWayExtension:
                 return Sidedness.TWO_SIDED if self.twoSided else Sidedness.ONE_SIDED
             return Sidedness.EITHER
 
@@ -502,7 +520,7 @@ class BuildWall:
                     opacityFromFlags(self.wall.data.cstat, 128) if masked else 1.0)
 
         def getPicNum(self):
-            if self.isPortalSurface():
+            if self.isPortalSurface() or self.oneWayExtension:
                 return max(0, self.wall.data.overpicnum)
             return self.getTextureSourceWall().data.picnum
         

@@ -513,8 +513,15 @@ class BuildMapImporter:
             dimensionSource = "ART"
         else:
             dimensionSource = "assumed native image size"
+        ## A split one-way surface must use the same NPOT phase on all its parts.
+        phaseUVs = uvs
+        if wPart.isOneWaySurface():
+            phaseUVs = uvs + [self.calculateWallUVCoords(part, vert)
+                              for part in wPart.wall.getWallParts()
+                              if part is not wPart and part.isOneWaySurface()
+                              for vert in part.getClippedVertices()]
         ## BUILD samples downwards, Blender UVs upwards. Undo the final UV rotation.
-        ys = [-uv[0 if rotated else 1] * effectiveHeight for uv in uvs]
+        ys = [-uv[0 if rotated else 1] * effectiveHeight for uv in phaseUVs]
         ## Ignore rounding noise at texel boundaries, not ordinary subpixel ranges.
         yMin, yMax = round(min(ys), 6), round(max(ys), 6)
         offset = self.legacyNPOTPhaseOffset(effectiveWidth, effectiveHeight, yMin, yMax)
@@ -528,9 +535,10 @@ class BuildMapImporter:
                       wPart.wall.sector.sectorIndex, wPart.wall.indexInMap, wPart.wallType.name, picnum, offset)
             return None
         period = 1 << (effectiveHeight - 1).bit_length()
+        rangeLabel = "surface Y range" if len(phaseUVs) > len(uvs) else "Y range"
         return (f"sector={wPart.wall.sector.sectorIndex}, wall={wPart.wall.indexInMap}, "
                 f"part={wPart.wallType.name}, tile={picnum} ({width}x{height}, {dimensionSource}), "
-                f"rotated={rotated}, legacy Y period={period} px, Y range=[{yMin:.6g}, {yMax:.6g}] px")
+                f"rotated={rotated}, legacy Y period={period} px, {rangeLabel}=[{yMin:.6g}, {yMax:.6g}] px")
 
     def addMapGeometry(self, splitSectors, splitWalls, splitSky, shadeToVertexColors=True):
         log.debug(f"Adding Map Geometry")
