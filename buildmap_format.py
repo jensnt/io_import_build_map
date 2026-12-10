@@ -29,7 +29,7 @@ import os
 import struct
 from typing import BinaryIO, List
 
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from . import game_tile_lookup
 
@@ -74,9 +74,6 @@ class BuildSector:
         self.walls: List[BuildWall] = []
         self.sprites: List[BuildSprite] = []
         self.wallLoops   = []  ## List of list of walls that form loops
-        self.zScal       = {}  ## Dict of Z-coordinate (height) of floor or ceiling at first point of sector
-        self.slopeAbs    = {}
-        self.slopeVector = {}  ## slope values (float 1 = 45 degrees)
         self.corrupted   = False
         self.level: List[BuildSector.SectLevel] = []
     
@@ -119,6 +116,8 @@ class BuildSector:
             else:
                 self.zScal = float(self.sector.data.ceilingz) / 8192
                 self.cstat = self.sector.data.ceilingstat
+            self.slopeAbs = self.getHeiNum() / 4096 if self.cstat & 2 else 0.0
+            self.slopeVector = Vector((0.0, 0.0))  ## slope 1 = 45 degrees
 
         def isFloor(self):
             return self.type is self.bmap.Level.FLOOR
@@ -180,20 +179,44 @@ class BuildSector:
         def getTexFlipYFactor(self):
             return 1 if self.getTexSwapXY() == self.getTexFlipY() else -1
         
-        def getHeightAtPos(self, xPos, yPos, respectEffectors=False):  ## TODO respectEffectors is experimental for now
-            slopeX = self.sector.slopeVector[self.type.name].x
-            slopeY = self.sector.slopeVector[self.type.name].y
-            zScal = self.zScal
-            zC9Sprite = None
-            if respectEffectors:
-                for sprite in self.sector.sprites:
-                    if sprite.data.lotag == 13:  ## C-9 Explosive Sprite moves floor to height of sprite until it explodes
-                        zC9Sprite = sprite.zScal
-                        break
-            if (zC9Sprite is not None) and (self.type == self.bmap.Level.FLOOR):
-                zScal = zC9Sprite
-            return (self.sector.walls[0].xScal - xPos)*slopeX + (self.sector.walls[0].yScal - yPos)*slopeY + zScal
-        
+        def finalize(self):
+            firstWall = self.sector.walls[0]
+            if firstWall.length == 0:
+                if self.slopeAbs != 0 or self.isTexAlignToFirstWall():
+                    log.warning(f"Sector {self.sector.sectorIndex} {self.type.name}: first wall has zero length; using base height and absolute texture alignment for review.")
+                self.slopeVector = Vector((0.0, 0.0))
+            else:
+                self.slopeVector = Vector((math.sin(firstWall.angle) * self.slopeAbs,
+                                           -math.cos(firstWall.angle) * self.slopeAbs))
+
+        def getHeightAtPos(self, xPos, yPos):
+            firstWall = self.sector.walls[0]
+            return ((firstWall.xScal - xPos) * self.slopeVector.x
+                    + (firstWall.yScal - yPos) * self.slopeVector.y + self.zScal)
+
+        def calculateUV(self, x, y, dimensions):
+            width, height = dimensions
+            panX, panY = self.getTexPanning()
+            ## BUILD sector panning uses the floor power of two (minimum 2 pixels).
+            if not self.isParallaxing():
+                panX *= (1 << max(1, int(width).bit_length() - 1)) / width
+                panY *= (1 << max(1, int(height).bit_length() - 1)) / height
+            expFactor = self.getTexExpansion()
+            firstWall = self.sector.walls[0]
+            if self.isTexAlignToFirstWall() and firstWall.length != 0:
+                ## Align to the first wall, measuring distance along the slope.
+                aligned = Vector((x, -y)) - firstWall.startVect
+                aligned.rotate(Matrix.Rotation(firstWall.angle, 2))
+                zDiff = self.getHeightAtPos(x, y) - self.zScal
+                x = aligned.x
+                y = math.sqrt(zDiff * zDiff + aligned.y * aligned.y)
+                if aligned.y < 0:
+                    y = -y
+            if self.getTexSwapXY():
+                x, y = y, x
+            return (x * self.getTexFlipXFactor() * (32.0 / width * expFactor) + panX,
+                    y * self.getTexFlipYFactor() * (32.0 / height * expFactor) + panY)
+
         def isParallaxing(self): ## mapster32: P toggle parallax
             return bool(self.cstat & 0x1)
         
@@ -383,11 +406,35 @@ class BuildWall:
                 return max(own.getCeiling(), neighbor.getCeiling(), key=lambda level: level.zScal)
             return (own if aligned else neighbor).getCeiling()
 
-        @property
-        def zBottom(self):
-            if self.usesPortalRendering():
-                return self.wall.sector.getFloor().zScal
-            return self.getBoundaryLevels()[0].zScal
+        def calculateUV(self, vertex, dimensions):
+            wall = self.wall
+            width, height = dimensions
+            skyLevel = self.getSkyLevel()
+            if skyLevel is not None:
+                ## Preview projection only: a parallax sky has no fixed wall UVs.
+                distance = (Vector((vertex.x, -vertex.y)) - wall.startVect).length
+                panX, panY = skyLevel.getTexPanning()
+                return (distance * 32 / width + panX,
+                        -vertex.z * 32 / height + panY)
+            texWall = self.getTextureSourceWall()
+            rotated = texWall.getTexRotate()
+            if rotated:
+                width, height = height, width
+
+            distance = (Vector((vertex.x, -vertex.y)) - wall.startVect).length
+            u = distance / wall.length if wall.length else 0.0
+            if wall.getTexFlipXFactor() < 0:
+                u = 1 - u
+            u = u * (wall.data.xrepeat * 8) / width + texWall.data.xpanning / width
+
+            ## Vertical repeat covers 4 pixels per unit of repeat per meter.
+            ## Classic BUILD Y panning uses the ceiling power of two (minimum 2 pixels).
+            legacyHeight = 1 << max(1, (int(height) - 1).bit_length())
+            zOffset = self.getAlignmentLevel().zScal - vertex.z
+            v = zOffset * (wall.data.yrepeat * 4) / height
+            v -= texWall.data.ypanning / (256 * height / legacyHeight)
+            v *= texWall.getTexFlipYFactor()
+            return (v, 1.0 - u) if rotated else (u, v)
 
         def calculateVertices(self):
             own = self.wall.sector
@@ -449,6 +496,15 @@ class BuildWall:
         def isSky(self):
             return self.renderType == self.wallType and self.isParallaxBoundary()
 
+        def getSkyLevel(self):
+            if self.isSky():
+                ## This artificial boundary closes the height difference to the
+                ## neighbor's sky plane. Use that plane's appearance for preview;
+                ## BUILD itself renders a view-dependent sky, not a textured wall.
+                return (self.neighborSector.getCeiling() if self.wallType == self.bmap.WallType.REDTOP
+                        else self.neighborSector.getFloor())
+            return None
+
         def getTextureSourceWall(self):
             if self.renderType == self.bmap.WallType.REDBOT and self.wall.getTexBottomSwap():
                 neighborWall = self.wall.getNeighborWall()
@@ -468,24 +524,33 @@ class BuildWall:
             return Sidedness.EITHER
 
         def getMaterialArgs(self):
+            skyLevel = self.getSkyLevel()
+            if skyLevel is not None:
+                return skyLevel.getMaterialArgs()
             masked = self.renderType == self.bmap.WallType.MASKED
             return (self.getPicNum(), self.getSidedness(),
                     AlphaMode.MASKED if masked else AlphaMode.OPAQUE,
                     opacityFromFlags(self.wall.data.cstat, 128) if masked else 1.0)
 
         def getPicNum(self):
+            skyLevel = self.getSkyLevel()
+            if skyLevel is not None:
+                return skyLevel.getPicNum()
             if self.usesPortalRendering():
                 return max(0, self.wall.data.overpicnum)
             return self.getTextureSourceWall().data.picnum
         
         def getShadeColor(self):
+            skyLevel = self.getSkyLevel()
+            if skyLevel is not None:
+                return skyLevel.getShadeColor()
             return self.bmap.calculateShadeColor(self.getTextureSourceWall().data.shade)
         
-        def getName(self, useIndexInMap=False, prefix=""):
+        def getName(self, useIndexInMap=False, prefix="", sky=False):
             wallType = self.bmap.WallType
             suffix = {wallType.WHITE: "", wallType.REDBOT: "_Bot", wallType.REDTOP: "_Top",
                       wallType.MASKED: "_Masked", wallType.ONEWAY: "_OneWay"}[self.wallType]
-            return self.wall.getName(useIndexInMap, prefix) + suffix
+            return self.wall.getName(useIndexInMap, prefix) + suffix + ("_Sky" if sky else "")
 
 class BuildSprite:
     def __init__(self):
@@ -611,6 +676,12 @@ class BuildSprite:
 
 
 class IPartParser(ABC):
+    def readBlock(self, mapFile, parentBuildMap):
+        raw = mapFile.read(self.read_size)
+        if len(raw) < self.read_size:
+            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        return raw
+
     @abstractmethod
     def parse(self, mapFile, parentBuildMap, count):
         pass
@@ -636,26 +707,8 @@ class BaseSectorParser(IPartParser):
             new_sect.data = self._read_data(mapFile, parentBuildMap, index)
             new_sect.bmap        = parentBuildMap
             new_sect.sectorIndex = index
-            new_sect.walls       = []
-            new_sect.sprites     = []
-            new_sect.wallLoops   = []  ## List of list of walls that form loops
-            new_sect.zScal       = {}  ## Z-coordinate (height) of floor or ceiling at first point of sector
-            new_sect.slopeAbs    = {}
-            new_sect.slopeVector = {}  ## slope values (float 1 = 45 degrees)
-            new_sect.corrupted   = False
-            new_sect.level       = []
-            
-            for lvl in new_sect.bmap.Level:  ## TODO Refactor this, too
-                new_sect.slopeAbs[lvl.name] = 0.0
-                new_sect.slopeVector[lvl.name] = Vector((0.0, 0.0))
-            if (new_sect.data.floorstat & 2) != 0:
-                new_sect.slopeAbs[new_sect.bmap.Level.FLOOR.name] = float(new_sect.data.floorheinum) / 4096
-            if (new_sect.data.ceilingstat & 2) != 0:
-                new_sect.slopeAbs[new_sect.bmap.Level.CEILING.name] = float(new_sect.data.ceilingheinum) / 4096
-            
-            for lvl in new_sect.bmap.Level:
-                new_sect.level.append(new_sect.SectLevel(new_sect, lvl))
-            
+            new_sect.level = [new_sect.SectLevel(new_sect, lvl) for lvl in parentBuildMap.Level]
+
             sectors.append(new_sect)
         log.debug(f"{self.__class__.__name__} - Parsed {len(sectors)} Sectors.")
         return sectors
@@ -679,13 +732,8 @@ class BaseWallParser(IPartParser):
             new_wall.data = self._read_data(mapFile, parentBuildMap, indexInMap)
             new_wall.bmap           = parentBuildMap
             new_wall.indexInMap     = indexInMap
-            new_wall.indexInSector  = None
-            new_wall.sector         = None
             new_wall.xScal          = float(new_wall.data.x) / 512
             new_wall.yScal          = float(new_wall.data.y) / 512
-            new_wall.neighborSectorIndex       = -1  ## This has in some cases shown more trustworthy results than relying on the walls nextwall and nextsector fields.
-            new_wall.neighborWallIndexInSector = -1  ## This has in some cases shown more trustworthy results than relying on the walls nextwall and nextsector fields.
-            new_wall.wallParts: List[BuildWall.WallPart] = []
             
             walls.append(new_wall)
         log.debug(f"{self.__class__.__name__} - Parsed {len(walls)} Walls.")
@@ -727,23 +775,17 @@ class BaseSpriteParser(IPartParser):
 
 class BuildSectorParser(BaseSectorParser):
     def _read_data(self, mapFile, parentBuildMap, index):
-        raw = mapFile.read(self.read_size)
-        if len(raw) < self.read_size:
-            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        raw = self.readBlock(mapFile, parentBuildMap)
         return self.SECTOR_DATA_NAMES._make(struct.unpack(self.SECTOR_DATA_FORMAT, raw))
 
 class BuildWallParser(BaseWallParser):
     def _read_data(self, mapFile, parentBuildMap, index):
-        raw = mapFile.read(self.read_size)
-        if len(raw) < self.read_size:
-            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        raw = self.readBlock(mapFile, parentBuildMap)
         return self.WALL_DATA_NAMES._make(struct.unpack(self.WALL_DATA_FORMAT, raw))
 
 class BuildSpriteParser(BaseSpriteParser):
     def _read_data(self, mapFile, parentBuildMap, index):
-        raw = mapFile.read(self.read_size)
-        if len(raw) < self.read_size:
-            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        raw = self.readBlock(mapFile, parentBuildMap)
         return self.SPRITE_DATA_NAMES._make(struct.unpack(self.SPRITE_DATA_FORMAT, raw))
 
 
@@ -753,9 +795,7 @@ class BloodSectorParser(BaseSectorParser):
         self.sectorBloodDataSize = 60  ## Size of additional Blood-DataBlock that might be appended to the regular Build-SectorData
     def _read_data(self, mapFile, parentBuildMap, index):
         key = (parentBuildMap.data.revisions * 40) & 0xFF
-        raw = bytearray(mapFile.read(self.read_size))
-        if len(raw) < self.read_size:
-            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        raw = bytearray(self.readBlock(mapFile, parentBuildMap))
         parentBuildMap.decrypt_block(raw, key, key_increment=0)
         data = self.SECTOR_DATA_NAMES._make(struct.unpack(self.SECTOR_DATA_FORMAT, raw))
         if data.extra > 0:
@@ -769,9 +809,7 @@ class BloodWallParser(BaseWallParser):
         self.wallBloodDataSize = 24  ## Size of additional Blood-DataBlock that might be appended to the regular Build-WallData
     def _read_data(self, mapFile, parentBuildMap, index):
         key = ((parentBuildMap.data.revisions * 40) | 0x4D) & 0xFF
-        raw = bytearray(mapFile.read(self.read_size))
-        if len(raw) < self.read_size:
-            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        raw = bytearray(self.readBlock(mapFile, parentBuildMap))
         parentBuildMap.decrypt_block(raw, key, key_increment=0)
         data = self.WALL_DATA_NAMES._make(struct.unpack(self.WALL_DATA_FORMAT, raw))
         if data.extra > 0:
@@ -785,9 +823,7 @@ class BloodSpriteParser(BaseSpriteParser):
         self.spriteBloodDataSize = 56  ## Size of additional Blood-DataBlock that might be appended to the regular Build-SpriteData
     def _read_data(self, mapFile, parentBuildMap, index):
         key = ((parentBuildMap.data.revisions * 44) | 0x4D) & 0xFF
-        raw = bytearray(mapFile.read(self.read_size))
-        if len(raw) < self.read_size:
-            parentBuildMap.handleError(ignorable=False, errorMsg="Unexpected end of file while reading data block")
+        raw = bytearray(self.readBlock(mapFile, parentBuildMap))
         parentBuildMap.decrypt_block(raw, key, key_increment=0)
         data = self.SPRITE_DATA_NAMES._make(struct.unpack(self.SPRITE_DATA_FORMAT, raw))
         if data.extra > 0:
@@ -856,94 +892,56 @@ class BuildMapBase(ABC):
         self.posyScal = float(self.data.posy) / 512
         self.poszScal = float(self.data.posz) / 8192
 
-        ## Find Wall Loops
-        log.debug("Start Finding Wall Loops")
-        for sect in self.sectors:
-            sectorWallLastIdx = sect.data.wallptr+sect.data.wallnum-1
-            while len(sect.walls) < sect.data.wallnum:
-                wallLoop = []
-                if len(sect.walls) == 0:
-                    ## First loop starts with sect.data.wallptr
-                    firstWallInLoop = self.getWall(sect.data.wallptr)
-                    if firstWallInLoop is None:
-                        sect.corrupted = True
-                        self.handleError(ignorable=True, errorMsg=f"Unable to find next wall for first loop for sector {sect.sectorIndex}")
-                        break
-                else:
-                    ## To find the first wall of the next loop,
-                    ## search for the next wall that is not yet assigned
-                    ## starting from the Sectors first wall.
-                    findNextIdx = sect.data.wallptr
-                    while True:
-                        wall = self.getWall(findNextIdx)
-                        if wall is None:
-                            sect.corrupted = True
-                            self.handleError(ignorable=True, errorMsg=f"Unable to find next wall for next loop for sector {sect.sectorIndex}")
-                            break
-                        if wall not in sect.walls:
-                            firstWallInLoop = wall
-                            break
-                        findNextIdx += 1
-                if sect.corrupted:
-                    break
-                ## Create the next wall loop
-                currentWall = firstWallInLoop
-                while True:
-                    sect.walls.append(currentWall)
-                    wallLoop.append(currentWall)
-                    if (currentWall.data.point2 < sect.data.wallptr) or (currentWall.data.point2 > sectorWallLastIdx):
-                        sect.corrupted = True
-                        self.handleError(ignorable=True, errorMsg=f"Wall loop extends outside sectors range! wall.data.point2 {currentWall.data.point2} not in range of sector walls! {sect.data.wallptr} to {sectorWallLastIdx} for sector {sect.sectorIndex}")
-                    currentWall = self.getWall(currentWall.data.point2)
-                    if (currentWall is None) or (currentWall in wallLoop) or ((not self.ignoreErrors) and (len(sect.walls) >= sect.data.wallnum)):
-                        if currentWall is None:
-                            sect.corrupted = True
-                            self.handleError(ignorable=True, errorMsg=f"Unable to find next wall for loop of sector {sect.sectorIndex} ! Wall is outside of map range.")
-                        elif currentWall != firstWallInLoop:
-                            sect.corrupted = True
-                            self.handleError(ignorable=True, errorMsg=f"Wall Loop did not end on first wall in loop in sector {sect.sectorIndex} !")
-                        if len(sect.walls) > sect.data.wallnum:
-                            sect.corrupted = True
-                            log.error(f"Walls in loop exceed number of walls in sector {sect.sectorIndex} !")
-                        break
-                sect.wallLoops.append(wallLoop)
-        log.debug("Finished Finding Wall Loops")
-
-        ## Link Walls to Sectors
-        for sect in self.getSectors():
-            wallIndexInSect = 0
-            for loop in sect.wallLoops:
-                for wall in loop:
-                    wall.indexInSector = wallIndexInSect
-                    wall.sector = sect
-                    wallIndexInSect += 1
-
-        ## Postprocessing: Find wall and sector neighbors of walls
+        self.findWallLoops()
+        self.linkWallsToSectors()
         if self.heuristicWallSearch:
             self.find_wall_neighbors_heuristic()
         else:
             self.find_wall_neighbors_by_index()
-
-        ## Postprocessing: Calculate Wall vectors and angles with now known basic properties
         for wall in self.walls:
-            if (wall.sector is None) or (wall.sector.corrupted):
+            if wall.sector is None or wall.sector.corrupted:
                 log.warning(f"Wall {wall.indexInMap} is not used or sector is corrupted!")
             else:
                 wall.finalize()
-
-        ## Postprocessing: Calculate slope for x and y directions separately
         for sect in self.getSectors():
-            if sect.walls[0].length == 0:
-                for level in sect.level:
-                    if sect.slopeAbs[level.type.name] != 0 or level.isTexAlignToFirstWall():
-                        log.warning(f"Sector {sect.sectorIndex} {level.type.name}: first wall has zero length; using base height and absolute texture alignment for review.")
-                continue  ## Keep the initialized zero slope vectors.
-            for lvl in self.Level:
-                sect.slopeVector[lvl.name] = Vector(((math.sin(sect.walls[0].angle) * sect.slopeAbs[lvl.name]),
-                                                     (math.cos(sect.walls[0].angle) * -1 * sect.slopeAbs[lvl.name])))
-
+            for level in sect.level:
+                level.finalize()
         log.debug(f"Finished parsing file: {self.mapFilePath}")
-    
+
+    def findWallLoops(self):
+        log.debug("Start Finding Wall Loops")
+        for sect in self.sectors:
+            start = sect.data.wallptr
+            end = start + sect.data.wallnum
+            if not 0 <= start < end <= len(self.walls):
+                sect.corrupted = True
+                self.handleError(ignorable=True, errorMsg=f"Invalid wall range for sector {sect.sectorIndex}: {start} to {end - 1}")
+                continue
+            visited = set()
+            for first in range(start, end):
+                if first in visited:
+                    continue
+                loop = []
+                index = first
+                while start <= index < end and index not in visited:
+                    visited.add(index)
+                    wall = self.walls[index]
+                    loop.append(wall)
+                    index = wall.data.point2
+                if index != first:
+                    sect.corrupted = True
+                    self.handleError(ignorable=True, errorMsg=f"Invalid wall loop for sector {sect.sectorIndex}: wall {index} does not close loop starting at {first}")
+                    break
+                sect.walls.extend(loop)
+                sect.wallLoops.append(loop)
+        log.debug("Finished Finding Wall Loops")
+
+    def linkWallsToSectors(self):
+        for sect in self.getSectors():
+            for index, wall in enumerate(sect.walls):
+                wall.indexInSector = index
+                wall.sector = sect
+
     @property
     def is_blood_map(self) -> bool:
         return True if self.map_type == MapType.BLOOD else False
@@ -1021,10 +1019,16 @@ class BuildMapBase(ABC):
     
     def find_wall_neighbors_by_index(self):
         for wall in self.getWalls():
-            if (wall.data.nextwall >= 0) and (wall.data.nextsector >= 0) and (wall.data.nextwall < self.data.numwalls) and (wall.data.nextsector < self.data.numsectors):
-                wall.neighborSectorIndex = wall.data.nextsector
-                wall.neighborWallIndexInSector = self.walls[wall.data.nextwall].indexInSector
-    
+            if wall.data.nextwall < 0 and wall.data.nextsector < 0:
+                continue
+            neighbor = self.getWall(wall.data.nextwall)
+            if (neighbor is None or neighbor.sector is None or neighbor.sector.corrupted
+                    or neighbor.sector.sectorIndex != wall.data.nextsector):
+                log.warning(f"Wall {wall.indexInMap}: inconsistent neighbor references; treating as a wall without a neighbor.")
+                continue
+            wall.neighborSectorIndex = neighbor.sector.sectorIndex
+            wall.neighborWallIndexInSector = neighbor.indexInSector
+
     @staticmethod
     def calculateAngle(buildAngle):
         return ((float(buildAngle) * math.pi) / 1024) * -1  ## 2048 = 360 deg = 2 PI
@@ -1057,11 +1061,8 @@ class BuildMapBase(ABC):
             return (min_shade_out, min_shade_out, min_shade_out, 1.0)
         
         if self.is_blood_map:
-            if shade <= 0:
-                v = 1.0
-            else:
-                shade_intensity_ratio = min(shade, max_shade_in) / max_shade_in
-                v = 1.0 - ((1.0 - min_shade_out) * shade_intensity_ratio)
+            shade_intensity_ratio = shade / max_shade_in
+            v = 1.0 - ((1.0 - min_shade_out) * shade_intensity_ratio)
             return (v, v, v, 1.0)
         else:
             r = -(0.000432*shade*shade) -(0.021012*shade) + (0.986183)

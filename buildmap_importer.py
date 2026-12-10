@@ -166,9 +166,10 @@ class BuildMapImporter:
         yCoords = sorted(set(vector.y for polyline in polylines for vector in polyline))
         trapezoids = list()
     
+        edges = self.getEdgesFromPolylines(polylines)
         for yIdx in range(len(yCoords)-1):
             xCoords = list()
-            for edge in self.getEdgesFromPolylines(polylines):
+            for edge in edges:
                 v0, v1 = edge if edge[0].y <= edge[1].y else (edge[1], edge[0])
                 if not (v0.y >= yCoords[yIdx + 1] or v1.y <= yCoords[yIdx]):
                     x0 = v0.x if v0.y >= yCoords[yIdx]   else (yCoords[yIdx]   - v0.y) * (v1.x - v0.x) / (v1.y - v0.y) + v0.x
@@ -176,6 +177,9 @@ class BuildMapImporter:
                     xCoords.append((x0, x1))
             
             xCoords.sort(key=lambda x: x[0] + x[1])
+            if len(xCoords) % 2:
+                log.warning("Odd number of polygon intersections in trapezoid fallback; skipping strip.")
+                continue
 
             xIdx = 0
             while xIdx < len(xCoords):
@@ -243,29 +247,24 @@ class BuildMapImporter:
                     offY -= (int(dims[1]) % 2) * 0.5
         return offX / 32, offY / 32
 
+    def newCollection(self, name, parent=None):
+        collection = bpy.data.collections.new(self.objectPrefix + name)
+        (self.mapCollection if parent is None else parent).children.link(collection)
+        return collection
+
     def addSprites(self, wallSpriteOffset, scaleSpritesLikeInGame=True, shadeToVertexColors=True):
         log.debug(f"Adding Sprites")
-        spriteCollection = bpy.data.collections.new(f"{self.objectPrefix}Sprites")
-        self.mapCollection.children.link(spriteCollection)
-        colFaceSprites = bpy.data.collections.new(f"{self.objectPrefix}FaceSprites")
-        colWallSprites = bpy.data.collections.new(f"{self.objectPrefix}WallSprites")
-        colFloorSprites = bpy.data.collections.new(f"{self.objectPrefix}FloorSprites")
-        colEffectSprites = bpy.data.collections.new(f"{self.objectPrefix}EffectSprites")
-        colItemSprites = bpy.data.collections.new(f"{self.objectPrefix}Items")
-        colWeaponSprites = bpy.data.collections.new(f"{self.objectPrefix}Weapons")
-        colAmmoSprites = bpy.data.collections.new(f"{self.objectPrefix}Ammo")
-        colEnemySprites = bpy.data.collections.new(f"{self.objectPrefix}Enemies")
-        colNoTextureSprites = bpy.data.collections.new(f"{self.objectPrefix}NoTexture")
+        spriteCollection = self.newCollection("Sprites")
+        colFaceSprites = self.newCollection("FaceSprites", spriteCollection)
+        colWallSprites = self.newCollection("WallSprites", spriteCollection)
+        colFloorSprites = self.newCollection("FloorSprites", spriteCollection)
+        colEffectSprites = self.newCollection("EffectSprites", spriteCollection)
+        colItemSprites = self.newCollection("Items", spriteCollection)
+        colWeaponSprites = self.newCollection("Weapons", spriteCollection)
+        colAmmoSprites = self.newCollection("Ammo", spriteCollection)
+        colEnemySprites = self.newCollection("Enemies", spriteCollection)
+        colNoTextureSprites = self.newCollection("NoTexture", spriteCollection)
         colNoTextureSprites.color_tag = 'COLOR_01'  # Red
-        spriteCollection.children.link(colFaceSprites)
-        spriteCollection.children.link(colWallSprites)
-        spriteCollection.children.link(colFloorSprites)
-        spriteCollection.children.link(colEffectSprites)
-        spriteCollection.children.link(colItemSprites)
-        spriteCollection.children.link(colWeaponSprites)
-        spriteCollection.children.link(colAmmoSprites)
-        spriteCollection.children.link(colEnemySprites)
-        spriteCollection.children.link(colNoTextureSprites)
         spriteCache = dict()
         
         total_sprites = max(1, self.bmap.data.numsprites)
@@ -297,7 +296,8 @@ class BuildMapImporter:
             dims = self.matManager.getDimensions(*sprite.getMaterialArgs())
             coff_x, coff_y = self.calculateSpriteCenterOffsets(sprite, dims)
             ## Only share meshes with identical effective offsets (origins stay at MAP positions).
-            spriteKey = (*sprite.getDataKey(), coff_x, coff_y)
+            shadeColor = sprite.getShadeColor() if shadeToVertexColors else None
+            spriteKey = (*sprite.getDataKey(), coff_x, coff_y, shadeColor)
             spriteWithEqualData = spriteCache.get(spriteKey, None)
             if spriteWithEqualData is None:
                 objCrtr = self.meshObjectCreator(self.matManager, name=sprite.getName(prefix=self.objectPrefix), shadeToVertexColors=shadeToVertexColors)
@@ -325,9 +325,8 @@ class BuildMapImporter:
                 ifx = int(flip_x)
                 ify = int(flip_y)
                 flipped = sprite.isFloorSprite() and flip_y and sidedness is Sidedness.ONE_SIDED
-                objCrtr.addFace([0, 1, 2, 3], sprite.getMaterialArgs(), sprite.getShadeColor(),
-                                flipped=flipped)
-                objCrtr.vertUVs = [(1-ifx, ify), (1-ifx, 1-ify), (ifx, 1-ify), (ifx, ify)]
+                objCrtr.addFace([0, 1, 2, 3], [(1-ifx, ify), (1-ifx, 1-ify), (ifx, 1-ify), (ifx, ify)],
+                                sprite.getMaterialArgs(), sprite.getShadeColor(), flipped=flipped)
                 newObj = objCrtr.create(collection)
                 spriteCache[spriteKey] = newObj
             else:
@@ -357,125 +356,6 @@ class BuildMapImporter:
         if len(colNoTextureSprites.objects) == 0:
             spriteCollection.children.unlink(colNoTextureSprites)
             bpy.data.collections.remove(colNoTextureSprites)
-    
-    
-    
-    def calculateSectorUVCoords(self, level, xCoord, yCoord):
-        picDimX,picDimY = self.matManager.getDimensions(*level.getMaterialArgs())
-        panX,panY       = level.getTexPanning()
-        ## BUILD sector panning uses the floor power of two (minimum 2 pixels).
-        if not level.isParallaxing():
-            panX *= (1 << max(1, int(picDimX).bit_length() - 1)) / picDimX
-            panY *= (1 << max(1, int(picDimY).bit_length() - 1)) / picDimY
-        expFactor       = level.getTexExpansion()
-        uvXFactor       = float(32)/picDimX * expFactor
-        uvYFactor       = float(32)/picDimY * expFactor
-        flipXFactor     = level.getTexFlipXFactor()
-        flipYFactor     = level.getTexFlipYFactor()
-        
-        if level.isTexAlignToFirstWall() and level.sector.walls[0].length != 0:
-            ## convert xCoord and yCoord to a coordinate system centered on and aligned with the first sector wall
-            vertexVectorAligned = Vector((xCoord, yCoord*-1)) - level.sector.walls[0].startVect
-            vertexVectorAligned.rotate(mathutils.Matrix.Rotation(level.sector.walls[0].angle, 2))
-            
-            ## Correct Y Dimension for Alligned Case
-            zDiff = level.zScal*-1 - level.getHeightAtPos(xCoord, yCoord)*-1
-            vertexVectorAligned_y = float(math.sqrt(zDiff * zDiff + vertexVectorAligned.y * vertexVectorAligned.y))
-            if vertexVectorAligned.y < 0:
-                vertexVectorAligned_y *= -1  ## Restore Sign
-            
-            if level.getTexSwapXY():
-                uvx = vertexVectorAligned_y*flipXFactor*uvXFactor+panX
-                uvy = vertexVectorAligned.x*flipYFactor*uvYFactor+panY
-            else:
-                uvx = vertexVectorAligned.x*flipXFactor*uvXFactor+panX
-                uvy = vertexVectorAligned_y*flipYFactor*uvYFactor+panY
-        else:
-            if level.getTexSwapXY():
-                uvx = yCoord*flipXFactor*uvXFactor+panX
-                uvy = xCoord*flipYFactor*uvYFactor+panY
-            else:
-                uvx = xCoord*flipXFactor*uvXFactor+panX
-                uvy = yCoord*flipYFactor*uvYFactor+panY
-        return (uvx,uvy)
-    
-    
-    def calculateWallUVCoord(self, inputCoord, alignTexZ, flipFactor, repeat, panning, picDim, panDivisor, panSign, pixFactor, flipPlus, flipAtStart):
-        outputUV = inputCoord - alignTexZ     ## Align to alignTexZPx (Both must already be relative to the Bottom of the wall)
-        
-        if flipAtStart and flipFactor < 0:
-            outputUV *= flipFactor
-            outputUV += flipPlus              ## + one wall width to make it appear as the wall mirrored on itself instead mirrored on the origin
-        
-        outputUV *= repeat * 8 * pixFactor    ## repeat * 8 tells how many pixels the whole width of the wall covers. After this line outputUV means: "Pixels covered by wallWidth"
-        outputUV /= float(picDim)             ## convert pixel coordinates into image coordinates from here on
-        outputUV += (float(panning) / float(panDivisor)) * panSign
-        
-        if not flipAtStart and flipFactor < 0:
-            outputUV *= flipFactor
-            outputUV += flipPlus              ## + one wall width to make it appear as the wall mirrored on itself instead mirrored on the origin
-        
-        return outputUV
-    
-    
-    def calculateWallUVCoords(self, wPart, vertex):
-        wall = wPart.wall
-        texWall = wPart.getTextureSourceWall()
-        alignTexZ = wPart.getAlignmentLevel().zScal * -1
-        picDimX, picDimY = self.matManager.getDimensions(*wPart.getMaterialArgs())
-        
-        # if the 90°-rotation flag is set, swap texture width and height
-        if texWall.getTexRotate():
-            picDimX, picDimY = picDimY, picDimX
-        
-        # compute normalized distance along the wall (0 to 1)
-        vertexDistFromWallStart = (Vector((vertex.x, vertex.y*-1)) - wall.startVect).length
-        relativeWallPos = 0.0 if wall.length == 0 else (vertexDistFromWallStart / wall.length)
-        
-        # compute vertical position relative to floor
-        zCoordRelativeToZBottom = (vertex.z * -1) - (wPart.zBottom * -1)
-        alignTexZRelativeToZBottom = alignTexZ - (wPart.zBottom * -1)
-        
-        ## X panning increases when the texture is moved left (uv coordinate moved right) and is realative to the texture width (not a fixed value like Y Panning)
-        uvx = self.calculateWallUVCoord(
-            inputCoord  = relativeWallPos,
-            alignTexZ   = 0,
-            flipFactor  = wall.getTexFlipXFactor(),
-            repeat      = wall.data.xrepeat,
-            panning     = texWall.data.xpanning,
-            picDim      = picDimX,
-            panDivisor  = picDimX,
-            panSign     = 1,
-            pixFactor   = 1,
-            flipPlus    = 1,
-            flipAtStart = True
-        )
-        
-        ## 1pud = 1024z = 4px = 0.125m
-        ## default wall height = 16pud = 16384z = 64px = 2m
-        ## the default wall height of 8192*2 z units is supposed to fit 64 pixels of a non stretched texture
-        ## (wall.yrepeat * 8) this is how many pixels a wall of the default height of (8192*2) really covers! (not 64 anymore) (a wall of different height covers different amout of pixels)
-        ## Classic BUILD Y panning uses the next power-of-two height (minimum 2 pixels).
-        legacyHeight = 1 << max(1, (int(picDimY) - 1).bit_length())
-        uvy = self.calculateWallUVCoord(
-            inputCoord  = zCoordRelativeToZBottom,
-            alignTexZ   = alignTexZRelativeToZBottom,
-            flipFactor  = texWall.getTexFlipYFactor(),
-            repeat      = wall.data.yrepeat,
-            panning     = texWall.data.ypanning,
-            picDim      = picDimY,
-            panDivisor  = 256 * picDimY / legacyHeight,
-            panSign     = -1,
-            pixFactor   = 0.5,
-            flipPlus    = 0,
-            flipAtStart = False
-        )
-        
-        # if rotated, rotate UV by 90° clockwise:
-        if texWall.getTexRotate():
-            return (uvy, 1.0 - uvx)
-        
-        return (uvx, uvy)
     
     
     
@@ -516,7 +396,7 @@ class BuildMapImporter:
         ## A split one-way surface must use the same NPOT phase on all its parts.
         phaseUVs = uvs
         if wPart.isOneWaySurface():
-            phaseUVs = uvs + [self.calculateWallUVCoords(part, vert)
+            phaseUVs = uvs + [part.calculateUV(vert, (width, height))
                               for part in wPart.wall.getWallParts()
                               if part is not wPart and part.isOneWaySurface()
                               for vert in part.vertices]
@@ -542,15 +422,10 @@ class BuildMapImporter:
 
     def addMapGeometry(self, splitSectors, splitWalls, splitSky, shadeToVertexColors=True):
         log.debug(f"Adding Map Geometry")
-        collectionMapGeo = bpy.data.collections.new("%sMap"%self.objectPrefix)
-        self.mapCollection.children.link(collectionMapGeo)
-        if splitWalls:
-            collectionWalls = bpy.data.collections.new("%sWalls"%self.objectPrefix)
-            self.mapCollection.children.link(collectionWalls)
-        if splitSky:
-            collectionSkyGeo = bpy.data.collections.new("%sSky"%self.objectPrefix)
-            self.mapCollection.children.link(collectionSkyGeo)
-        
+        collectionMapGeo = self.newCollection("Map")
+        collectionWalls = self.newCollection("Walls") if splitWalls else None
+        collectionSkyGeo = self.newCollection("Sky") if splitSky else None
+
         objCrtrMap = self.meshObjectCreator(self.matManager, name="%sMapGeometry"%self.objectPrefix, shadeToVertexColors=shadeToVertexColors)
         objCrtrSky = self.meshObjectCreator(self.matManager, name="%sMapGeometry_Sky"%self.objectPrefix, shadeToVertexColors=shadeToVertexColors)
         
@@ -577,57 +452,47 @@ class BuildMapImporter:
                     objCrtrLvl = objCrtrSky if levelSplitSky else objCrtrMap
                 
                 if tessellationValid:
-                    firstVert = objCrtrLvl.vertIdx
-                    for wall in sector.walls:
-                        objCrtrLvl.verts.append(Vector((wall.xScal, -wall.yScal, -level.getHeightAtPos(wall.xScal, wall.yScal))))
-                        objCrtrLvl.vertIdx += 1
-                    for faceIdxTriple in faceIndices:
-                        objCrtrLvl.addLevelFace([firstVert + idx for idx in faceIdxTriple], level)
-                        for faceIdx in faceIdxTriple:
-                            objCrtrLvl.vertUVs.append(self.calculateSectorUVCoords(level, sector.walls[faceIdx].xScal, sector.walls[faceIdx].yScal))
+                    self.addLevelGeometry(objCrtrLvl, level, [(w.xScal, w.yScal) for w in sector.walls], faceIndices)
                 else:
-                    ## Fallback in case tessellate_polygon did not succeed - likely because of degenerate geometry
                     for trapezoid in self.cutPolygonIntoTrapezoids(sector.getPolyLines()):
-                        face = list()
-                        for vert in trapezoid:
-                            z = level.getHeightAtPos(vert.x, vert.y)
-                            objCrtrLvl.verts.append(Vector((vert.x, vert.y*-1, z*-1)))
-                            objCrtrLvl.vertUVs.append(self.calculateSectorUVCoords(level, vert.x, vert.y))
-                            face.append(objCrtrLvl.vertIdx)
-                            objCrtrLvl.vertIdx += 1
-                        objCrtrLvl.addLevelFace(face, level)
-                
+                        self.addLevelGeometry(objCrtrLvl, level, trapezoid, [range(len(trapezoid))])
+
                 if splitSectors:
                     objCrtrLvl.create(collectionSkyGeo if levelSplitSky else collectionMapGeo)
                     self.saveLevelCustomProps(level, objCrtrLvl.obj)
 
             for wall in sector.walls:
-                objCrtrWall = objCrtrMap
                 for wPart in wall.getWallParts():
                     splitToSky = splitSky and wPart.isSky()
-                    splitThisWall = splitWalls or splitToSky
-                    if splitThisWall:
-                        objCrtrWall = self.meshObjectCreator(self.matManager, name=wPart.getName(prefix=self.objectPrefix), shadeToVertexColors=shadeToVertexColors)
-                    face = list()
-                    faceUVs = list()
-                    for vert in wPart.vertices:
-                        objCrtrWall.verts.append(Vector((vert.x, vert.y*-1, vert.z*-1)))
-                        faceUVs.append(self.calculateWallUVCoords(wPart, vert))
-                        face.append(objCrtrWall.vertIdx)
-                        objCrtrWall.vertIdx += 1
-                    if len(face) > 0:
-                        objCrtrWall.addFace(face, wPart.getMaterialArgs(), wPart.getShadeColor())
-                        review = self.correctLegacyNPOTMapping(wPart, faceUVs)
-                        objCrtrWall.vertUVs.extend(faceUVs)
-                        if review is not None:
-                            objCrtrWall.npotReviews.append((len(objCrtrWall.faces) - 1, review))
-                    if splitThisWall:
+                    objCrtrWall = objCrtrSky if splitToSky else objCrtrMap
+                    if splitWalls:
+                        objCrtrWall = self.meshObjectCreator(self.matManager, name=wPart.getName(prefix=self.objectPrefix, sky=splitToSky), shadeToVertexColors=shadeToVertexColors)
+                    self.addWallGeometry(objCrtrWall, wPart)
+                    if splitWalls:
                         objCrtrWall.create(collectionSkyGeo if splitToSky else collectionWalls)
                         self.saveWallCustomProps(wall, objCrtrWall.obj)
-        
+
         objCrtrMap.create(collectionMapGeo)
         if splitSky:
             objCrtrSky.create(collectionSkyGeo)
+
+    def addLevelGeometry(self, creator, level, points, faces):
+        dimensions = self.matManager.getDimensions(*level.getMaterialArgs())
+        indices = creator.addVertices(Vector((x, -y, -level.getHeightAtPos(x, y))) for x, y in points)
+        uvs = [level.calculateUV(x, y, dimensions) for x, y in points]
+        for face in faces:
+            creator.addLevelFace([indices[idx] for idx in face], [uvs[idx] for idx in face], level)
+
+    def addWallGeometry(self, creator, part):
+        if not part.vertices:
+            return
+        dimensions = self.matManager.getDimensions(*part.getMaterialArgs())
+        uvs = [part.calculateUV(vertex, dimensions) for vertex in part.vertices]
+        review = self.correctLegacyNPOTMapping(part, uvs)
+        indices = creator.addVertices(Vector((v.x, -v.y, -v.z)) for v in part.vertices)
+        creator.addFace(indices, uvs, part.getMaterialArgs(), part.getShadeColor())
+        if review is not None:
+            creator.npotReviews.append((len(creator.faces) - 1, review))
 
     class meshObjectCreator:
         def __init__(self, matManager, name="NewObject", shadeToVertexColors=True):
@@ -639,41 +504,39 @@ class BuildMapImporter:
             self.faces = list()
             self.faceMaterialKeys = list()
             self.faceShadeColors = list()
-            self.faceIsFlipped = list()
             self.npotReviews = list()
             self.materialIdxDict = dict()
             self.obj = None
             self.vertColorLayer = None
             self.shadeToVertexColors = shadeToVertexColors
-            self.vertIdx = 0
         
-        def addFace(self, face, materialArgs, vertShadeColor=(1.0, 1.0, 1.0, 1.0), flipped=False):
+        def addVertices(self, vertices):
+            start = len(self.verts)
+            self.verts.extend(vertices)
+            return list(range(start, len(self.verts)))
+
+        def addFace(self, face, uvs, materialArgs, vertShadeColor=(1.0, 1.0, 1.0, 1.0), flipped=False):
+            ## Keep vertex and UV loop order together when reversing winding.
+            if flipped:
+                face = face[:1] + face[:0:-1]
+                uvs = uvs[:1] + uvs[:0:-1]
             self.faces.append(face)
+            self.vertUVs.extend(uvs)
             self.faceMaterialKeys.append(materialArgs)
             self.faceShadeColors.append(vertShadeColor)
-            self.faceIsFlipped.append(flipped)
-        
-        def addLevelFace(self, face, level):
+
+        def addLevelFace(self, face, uvs, level):
             ## The sign of the projected area is the sign of the normal's Z
             ## component, including on slopes. Work relative to the first vertex.
             origin = self.verts[face[0]]
             points = [self.verts[idx] - origin for idx in face]
             area = sum(a.x * b.y - a.y * b.x for a, b in zip(points, points[1:] + points[:1]))
             flipped = area < 0 if level.isFloor() else area > 0
-            self.addFace(face, level.getMaterialArgs(), level.getShadeColor(), flipped=flipped)
+            self.addFace(face, uvs, level.getMaterialArgs(), level.getShadeColor(), flipped=flipped)
 
         def create(self, collection=None):
             if len(self.verts) <= 0:
                 return self.obj
-
-            ## Reverse vertex and UV loop order together, before creating the mesh.
-            loopStart = 0
-            for i, face in enumerate(self.faces):
-                loopEnd = loopStart + len(face)
-                if self.faceIsFlipped[i]:
-                    self.faces[i] = face[:1] + face[:0:-1]
-                    self.vertUVs[loopStart+1:loopEnd] = self.vertUVs[loopStart+1:loopEnd][::-1]
-                loopStart = loopEnd
 
             mesh = bpy.data.meshes.new(self.name)
             mesh.from_pydata(self.verts, self.edges, self.faces)
